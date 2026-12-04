@@ -61,7 +61,7 @@ async function serveCommand(): Promise<number> {
   const binDir = resolve(dirname(fileURLToPath(import.meta.url)), "../bin");
   const running = await serve({ dataDir: dir, binDir, ...config });
   process.stdout.write(
-    `tjorch is running at ${running.url}\n  data: ${dir}\n  agents: ${Object.keys(config.agents).join(", ") || "(none configured)"}\n  plugins: ${running.plugins.names.join(", ") || "(none)"}\n  web UI: ${running.url}/#token=${running.operatorToken}\n`,
+    `tjorch is running at ${running.url}\n  data: ${dir}\n  agents: ${Object.keys(config.agents).join(", ") || "(none configured)"}\n  plugins: ${running.plugins.names.join(", ") || "(none)"}\n  web UI: ${running.url} (run \`tjorch open\` for the login link)\n`,
   );
   await new Promise<void>((done) => {
     const shutdown = () => {
