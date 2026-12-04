@@ -5,6 +5,7 @@ import type { Automation, Disposition, Task, Turn, Wait } from "@tjorch/core";
 import { operatorToken, serve } from "@tjorch/server";
 import { api, ApiError, serverUrl } from "./client.js";
 import { dataDir, loadConfig } from "./config.js";
+import { legacyCommand } from "./legacy.js";
 
 const HELP = `tjorch — run coding agents on tasks
 
@@ -25,6 +26,10 @@ const HELP = `tjorch — run coding agents on tasks
   tjorch automation list
   tjorch automation enable|disable|run|remove <id>
 
+  tjorch legacy show MIT-123                     read-only Paperclip archive: issue, documents, attachments
+  tjorch legacy comments MIT-123                 its comment thread
+  tjorch legacy search "<text>" [--limit n]      full-text over titles, descriptions, comments, documents
+
 Inside a turn (used by the agent):
   tjorch turn next "<handover>"
   tjorch turn ask "<question>" [--option <a> --option <b>]
@@ -44,6 +49,7 @@ export async function main(argv: string[]): Promise<number> {
     if (group === "task" && command) return await taskCommand(command, rest);
     if (group === "automation" && command) return await automationCommand(command, rest);
     if (group === "turn" && command) return await turnCommand(command, rest);
+    if (group === "legacy" && command) return await legacyCommand(command, rest);
     process.stdout.write(HELP);
     return group === undefined || group === "help" || group === "--help" ? 0 : 2;
   } catch (err) {
