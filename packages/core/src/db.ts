@@ -95,6 +95,13 @@ const MIGRATIONS: string[] = [
     last_event_id integer not null
   );
   `,
+  // Paperclip import (MIT-2089): legacy_key is the Paperclip identifier (MIT-123) so a re-run updates the same task;
+  // legacy_meta is JSON {status, priority, assignee, ...} holding what tjorch's four states cannot express.
+  `
+  alter table tasks add column legacy_key text;
+  alter table tasks add column legacy_meta text;
+  create unique index tasks_legacy_key on tasks(legacy_key) where legacy_key is not null;
+  `,
 ];
 
 /** Opens (and migrates) a tjorch database. Use ":memory:" in tests. */

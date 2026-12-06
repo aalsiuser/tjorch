@@ -7,6 +7,8 @@ import {
   type Automation,
   type NewAutomation,
   type Disposition,
+  type LegacyImport,
+  type LegacyImportChange,
   type NewTask,
   type Task,
   type TaskEvent,
@@ -44,6 +46,63 @@ export class Engine {
   constructor(private readonly db: DatabaseSync, options: EngineOptions = {}) {
     this.turnBudget = options.turnBudget ?? 50;
     this.now = options.now ?? (() => new Date());
+  }
+
+  /**
+   * Upserts one Paperclip issue, keyed by its identifier. Open issues are parked on the human so the dispatcher
+   * never starts an agent by itself; closed ones land `done`. A task someone has since resumed keeps its state.
+   * Returns what changed so a second run over the same data can prove it is a no-op.
+   */
+  importLegacy(input: LegacyImport): LegacyImportChange {
+    return this.tx(() => {
+      let workspace: string;
+      try {
+        workspace = realpathSync(input.workspace);
+        if (!statSync(workspace).isDirectory()) throw new Error("not directory");
+      } catch {
+        throw new CommandError("invalid_input", `workspace "${input.workspace}" is not an existing directory`);
+      }
+      const meta = JSON.stringify(input.meta);
+      const row = this.db.prepare("select * from tasks where legacy_key = ?").get(input.key) as Record<string, unknown> | undefined;
+      if (!row) {
+        const res = this.db
+          .prepare(
+            `insert into tasks (title, goal, workspace, agent, agent_options, state, result, created_by, created_at, updated_at, legacy_key, legacy_meta)
+             values (?, ?, ?, ?, '{}', 'waiting', ?, 'legacy-import', ?, ?, ?, ?)`,
+          )
+          .run(input.title, input.goal, workspace, input.agent, input.result, input.createdAt, this.stamp(), input.key, meta);
+        const id = Number(res.lastInsertRowid);
+        this.emit(id, null, "legacy-import", "task.created", { legacyKey: input.key });
+        if (input.state === "done") this.setState(id, "done", { result: input.result });
+        else this.park(id, "human", { reason: input.waitReason }, "legacy-import");
+        return "created";
+      }
+      const task = rowToTask(row);
+      const reopen = input.state === "waiting" && task.state === "done";
+      const close = input.state === "done" && task.state !== "done";
+      const fieldsChanged =
+        task.title !== input.title ||
+        task.goal !== input.goal ||
+        task.workspace !== workspace ||
+        task.agent !== input.agent ||
+        (task.result ?? null) !== input.result ||
+        row.legacy_meta !== meta;
+      if (!fieldsChanged && !reopen && !close) return "unchanged";
+      this.db
+        .prepare("update tasks set title = ?, goal = ?, workspace = ?, agent = ?, legacy_meta = ?, updated_at = ?, revision = revision + 1 where id = ?")
+        .run(input.title, input.goal, workspace, input.agent, meta, this.stamp(), task.id);
+      if (close) {
+        this.db.prepare("update waits set closed_at = ? where task_id = ? and closed_at is null").run(this.stamp(), task.id);
+        this.setState(task.id, "done", { result: input.result });
+      } else if (input.state === "done" && (task.result ?? null) !== input.result) {
+        this.setState(task.id, "done", { result: input.result });
+      } else if (reopen) {
+        this.setState(task.id, "waiting", { result: null });
+        this.park(task.id, "human", { reason: input.waitReason }, "legacy-import");
+      }
+      this.emit(task.id, null, "legacy-import", "task.updated", { legacyKey: input.key });
+      return "updated";
+    });
   }
 
   /** Called after each committed event. Listener errors never affect the command. */
@@ -673,6 +732,8 @@ function rowToTask(r: Record<string, unknown>): Task {
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
     revision: r.revision as number,
+    legacyKey: (r.legacy_key as string | null) ?? null,
+    legacyMeta: r.legacy_meta ? (JSON.parse(r.legacy_meta as string) as Record<string, unknown>) : null,
   };
 }
 
