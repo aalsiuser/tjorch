@@ -29,6 +29,7 @@ const HELP = `tjorch — run coding agents on tasks
   tjorch legacy show MIT-123                     read-only Paperclip archive: issue, documents, attachments
   tjorch legacy comments MIT-123                 its comment thread
   tjorch legacy search "<text>" [--limit n]      full-text over titles, descriptions, comments, documents
+  tjorch legacy import [MIT-123 ...] [--workspace <dir>]   idempotent: Paperclip issues -> tasks + bundles
 
 Inside a turn (used by the agent):
   tjorch turn next "<handover>"

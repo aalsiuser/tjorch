@@ -30,6 +30,10 @@ export interface Task {
   createdAt: string;
   updatedAt: string;
   revision: number;
+  /** Paperclip identifier (MIT-123) when imported from the legacy store. */
+  legacyKey: string | null;
+  /** What tjorch's four states cannot express: original Paperclip status, priority, assignee. */
+  legacyMeta: Record<string, unknown> | null;
 }
 
 export interface Turn {
@@ -82,6 +86,23 @@ export interface NewTask {
   /** Same key + same actor returns the task created the first time. */
   requestId?: string;
 }
+
+/** One Paperclip issue, ready to become (or update) a tjorch task. */
+export interface LegacyImport {
+  key: string;
+  title: string;
+  goal: string;
+  workspace: string;
+  agent: string;
+  /** done: imported closed. waiting: imported open, parked on the human so no agent starts by itself. */
+  state: "done" | "waiting";
+  result: string | null;
+  waitReason: string;
+  meta: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type LegacyImportChange = "created" | "updated" | "unchanged";
 
 /** A schedule that creates ordinary tasks. Nothing about how they run is special. */
 export interface Automation {

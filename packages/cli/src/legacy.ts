@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ApiError } from "./client.js";
+import { importAll } from "./legacy-import.js";
 
 type Row = Record<string, string | number | null>;
 
@@ -86,7 +87,19 @@ function search(db: DatabaseSync, text: string | undefined, limit: number): void
   if (!hits.length) process.stdout.write("no matches\n");
 }
 
+function runImport(args: string[]): void {
+  const at = args.indexOf("--workspace");
+  const workspace = at >= 0 ? (args[at + 1] ?? process.cwd()) : process.cwd();
+  const only = args.filter((a, i) => /^MIT-\d+$/.test(a) && args[i - 1] !== "--workspace");
+  const s = importAll({ root: legacyDir(), workspace, only: only.length ? only : undefined });
+  process.stdout.write(`created ${s.created}  updated ${s.updated}  unchanged ${s.unchanged}  (open ${s.open}, closed ${s.closed})\nbundles in ${join(legacyDir(), "bundles")}\n`);
+}
+
 export async function legacyCommand(command: string, args: string[]): Promise<number> {
+  if (command === "import") {
+    runImport(args);
+    return 0;
+  }
   const db = open();
   try {
     if (command === "show") show(db, args[0]);
@@ -98,7 +111,7 @@ export async function legacyCommand(command: string, args: string[]): Promise<nu
       const limit = limitAt >= 0 ? Number(args[limitAt + 1]) || 20 : 20;
       const words = limitAt >= 0 ? args.slice(0, limitAt).concat(args.slice(limitAt + 2)) : args;
       search(db, words.join(" "), limit);
-    } else throw new ApiError(`unknown legacy command "${command}" (show, search, comments)`);
+    } else throw new ApiError(`unknown legacy command "${command}" (show, search, comments, import)`);
     return 0;
   } finally {
     db.close();
