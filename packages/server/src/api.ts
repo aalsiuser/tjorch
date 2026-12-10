@@ -3,7 +3,7 @@ import { createReadStream, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { CommandError, turnLogFile, type Disposition, type Engine } from "@tjorch/core";
+import { CommandError, turnLogFile, type Disposition, type Engine, type TaskStage } from "@tjorch/core";
 
 export interface ApiOptions {
   engine: Engine;
@@ -51,8 +51,9 @@ export function createApi(options: ApiOptions): Server {
   route("GET", "/api/meta", () => ({ agents: options.agents, defaultAgent: options.defaultAgent ?? options.agents[0] ?? null }));
   route("GET", "/api/tasks", ({ query }) => {
     const state = query.get("state") ?? undefined;
+    const stage = query.get("stage") ?? undefined;
     const parent = query.get("parent");
-    const tasks = engine.listTasks({ state: state as never, parentId: parent ? Number(parent) : undefined });
+    const tasks = engine.listTasks({ state: state as never, stage: stage as never, parentId: parent ? Number(parent) : undefined });
     return { tasks: tasks.map((t) => ({ ...t, wait: t.state === "waiting" ? engine.activeWait(t.id) : null })) };
   });
   route("POST", "/api/tasks", ({ body, actor }) => ({ task: engine.createTask({ ...body, createdBy: actor }) }));
@@ -70,6 +71,7 @@ export function createApi(options: ApiOptions): Server {
   route("POST", "/api/tasks/:id/answer", ({ params, body, actor }) => ({ task: engine.answer(id(params), Number(body.waitId), String(body.answer ?? ""), actor) }));
   route("POST", "/api/tasks/:id/resume", ({ params, actor }) => ({ task: engine.resume(id(params), actor) }));
   route("POST", "/api/tasks/:id/stop", ({ params, actor }) => ({ task: engine.stop(id(params), actor) }));
+  route("POST", "/api/tasks/:id/stage", ({ params, body, actor }) => ({ task: engine.move(id(params), String(body.stage ?? "") as TaskStage, body.note === undefined ? undefined : String(body.note), actor) }));
   route("POST", "/api/tasks/:id/reopen", ({ params, body, actor }) => ({ task: engine.reopen(id(params), String(body.instructions ?? ""), actor) }));
   route("GET", "/api/events", ({ query }) => ({ events: engine.events({ after: Number(query.get("after") ?? 0), limit: 500 }) }));
   route("GET", "/api/turns/:id/log", ({ params, res }) => {

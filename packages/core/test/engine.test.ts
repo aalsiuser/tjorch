@@ -3,6 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CommandError, Engine, openDb } from "../src/index.js";
+import { DatabaseSync } from "node:sqlite";
+import { MIGRATIONS } from "../src/db.js";
+
+const MIGRATION_1 = MIGRATIONS[0]!;
 
 function setup(options: { turnBudget?: number } = {}) {
   let t = Date.parse("2026-01-01T00:00:00Z");
@@ -12,7 +16,7 @@ function setup(options: { turnBudget?: number } = {}) {
   /** A real directory per name, because workspaces must exist. */
   const ws = (name = "ws") => (mkdirSync(join(root, name), { recursive: true }), join(root, name));
   const create = (goal = "do the thing", extra: { workspace?: string; [key: string]: unknown } = {}) =>
-    engine.createTask({ goal, agent: "fake", ...extra, workspace: ws(extra.workspace ?? "ws") });
+    engine.createTask({ goal, agent: "fake", stage: "in_progress", ...extra, workspace: ws(extra.workspace ?? "ws") });
   return { engine, create, clock, ws, root };
 }
 
@@ -239,7 +243,7 @@ describe("decisions and messages", () => {
     const real = ws("real");
     symlinkSync(real, join(root, "alias"));
     create("a", { workspace: "real" });
-    const b = engine.createTask({ goal: "b", agent: "fake", workspace: join(root, "alias") });
+    const b = engine.createTask({ goal: "b", agent: "fake", stage: "in_progress", workspace: join(root, "alias") });
     expect(b.workspace).toBe(engine.getTask(1).workspace);
     expect(engine.claimNext()).not.toBeNull();
     expect(engine.claimNext()).toBeNull();
@@ -360,8 +364,126 @@ describe("idempotency and events", () => {
     const c = engine.claimNext()!;
     engine.setDisposition(c.turn.id, c.token, { kind: "done", result: "ok" });
     engine.endTurn(c.turn.id, { exit: "ok" });
-    expect(seen).toEqual(["task.created", "turn.started", "turn.disposition", "turn.ended", "task.done"]);
+    expect(seen).toEqual(["task.created", "turn.started", "turn.disposition", "turn.ended", "task.done", "task.moved"]);
     const firstTwo = engine.events({ taskId: task.id, limit: 2 });
-    expect(engine.events({ after: firstTwo[1]!.id }).map((e) => e.kind)).toEqual(["turn.disposition", "turn.ended", "task.done"]);
+    expect(engine.events({ after: firstTwo[1]!.id }).map((e) => e.kind)).toEqual(["turn.disposition", "turn.ended", "task.done", "task.moved"]);
+  });
+});
+
+describe("board stages", () => {
+  const finish = (engine: Engine, result = "shipped") => {
+    const claim = engine.claimNext()!;
+    engine.setDisposition(claim.turn.id, claim.token, { kind: "done", result });
+    engine.endTurn(claim.turn.id, { exit: "ok" });
+    return claim.task.id;
+  };
+
+  it("keeps a new task in backlog until it is moved to in progress", () => {
+    const { engine, create } = setup();
+    const task = create("plan it", { stage: undefined });
+    expect(task.stage).toBe("backlog");
+    expect(engine.claimNext()).toBeNull();
+    expect(engine.move(task.id, "in_progress").stage).toBe("in_progress");
+    expect(engine.claimNext()!.task.id).toBe(task.id);
+  });
+
+  it("moves a top-level task to review when its agent says done, and a child straight to done", () => {
+    const { engine, create } = setup();
+    const parent = create("parent", { workspace: "p" });
+    const child = create("child", { workspace: "c", parentId: parent.id });
+    finish(engine);
+    finish(engine);
+    expect(engine.getTask(parent.id)).toMatchObject({ state: "done", stage: "review" });
+    expect(engine.getTask(child.id)).toMatchObject({ state: "done", stage: "done" });
+  });
+
+  it("starts a QA child on testing, whose done moves the card to done", () => {
+    const { engine, create } = setup();
+    const task = create("build the export");
+    finish(engine, "export works");
+    const moved = engine.move(task.id, "testing", "check the CSV header too");
+    expect(moved.stage).toBe("testing");
+    const qa = engine.getTask(moved.qaTaskId!);
+    expect(qa).toMatchObject({ parentId: task.id, stage: "in_progress", state: "queued", agent: "fake" });
+    expect(qa.goal).toContain("build the export");
+    expect(qa.goal).toContain("export works");
+    expect(qa.goal).toContain("check the CSV header too");
+    expect(finish(engine, "all good")).toBe(qa.id);
+    expect(engine.getTask(task.id).stage).toBe("done");
+    expect(engine.getTask(qa.id).stage).toBe("done");
+  });
+
+  it("leaves the card in testing when QA hands back", () => {
+    const { engine, create } = setup();
+    const task = create();
+    finish(engine);
+    const qa = engine.move(task.id, "testing").qaTaskId!;
+    const claim = engine.claimNext()!;
+    engine.setDisposition(claim.turn.id, claim.token, { kind: "handback", reason: "the button does nothing" });
+    engine.endTurn(claim.turn.id, { exit: "ok" });
+    expect(engine.getTask(task.id).stage).toBe("testing");
+    expect(engine.getTask(qa).state).toBe("waiting");
+  });
+
+  it("reopens a finished card dragged back to in progress, with the note as instructions", () => {
+    const { engine, create } = setup();
+    const task = create();
+    finish(engine);
+    expect(() => engine.move(task.id, "in_progress")).toThrow(/needs a note/);
+    const back = engine.move(task.id, "in_progress", "the title is wrong");
+    expect(back).toMatchObject({ stage: "in_progress", state: "queued", result: null });
+    const claim = engine.claimNext()!;
+    expect(engine.buildBrief(claim.turn.id)).toContain("the title is wrong");
+  });
+
+  it("parks a queued QA child when its card leaves testing by hand", () => {
+    const { engine, create } = setup();
+    const task = create();
+    finish(engine);
+    const qa = engine.move(task.id, "testing").qaTaskId!;
+    engine.move(task.id, "review");
+    expect(engine.getTask(qa).stage).toBe("backlog");
+    expect(engine.claimNext()).toBeNull();
+  });
+
+  it("refuses moves that do not fit the task's state", () => {
+    const { engine, create } = setup();
+    const task = create();
+    expect(() => engine.move(task.id, "review")).toThrow(/has not finished/);
+    engine.claimNext();
+    expect(() => engine.move(task.id, "backlog")).toThrow(/running/);
+    expect(() => engine.move(task.id, "nowhere" as never)).toThrow(/unknown stage/);
+  });
+
+  it("uses the configured QA agent", () => {
+    const db = openDb(":memory:");
+    const engine = new Engine(db, { qaAgent: "tester" });
+    const dir = mkdtempSync(join(tmpdir(), "tjorch-qa-"));
+    const task = engine.createTask({ goal: "x", agent: "fake", workspace: dir, stage: "in_progress" });
+    finish(engine);
+    expect(engine.getTask(engine.move(task.id, "testing").qaTaskId!).agent).toBe("tester");
+  });
+
+  it("puts automation and agent-created tasks straight into in progress", () => {
+    const { engine, create, ws } = setup();
+    const a = engine.createAutomation({ schedule: "* * * * *", goal: "nightly", agent: "fake", workspace: ws("auto") });
+    expect(engine.runAutomation(a.id).stage).toBe("in_progress");
+    create("parent", { workspace: "p2" });
+    const claim = engine.claimNext()!;
+    expect(engine.createChildTask(claim.turn.id, claim.token, { goal: "sub" }).stage).toBe("in_progress");
+  });
+});
+
+describe("board migration", () => {
+  it("puts existing finished tasks in done and everything else in progress", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "tjorch-mig-")), "t.db");
+    const raw = new DatabaseSync(path);
+    raw.exec(MIGRATION_1);
+    raw.exec("pragma user_version = 1");
+    raw.exec(`insert into tasks (title, goal, workspace, agent, state, created_by, created_at, updated_at) values
+      ('a','a','/tmp','fake','done','x','t','t'), ('b','b','/tmp','fake','waiting','x','t','t'), ('c','c','/tmp','fake','queued','x','t','t')`);
+    raw.close();
+    const engine = new Engine(openDb(path));
+    expect(engine.listTasks().sort((x, y) => x.id - y.id).map((t) => t.stage)).toEqual(["done", "in_progress", "in_progress"]);
   });
 });

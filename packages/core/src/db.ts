@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 
 /** Schema versions, applied in order. Never edit a published entry; append a new one. */
-const MIGRATIONS: string[] = [
+export const MIGRATIONS: string[] = [
   `
   create table tasks (
     id integer primary key autoincrement,
@@ -94,6 +94,15 @@ const MIGRATIONS: string[] = [
     plugin text primary key,
     last_event_id integer not null
   );
+  `,
+  // Board stages. Existing work keeps running: finished tasks go to Done, everything else to In
+  // progress. Putting them in Backlog would stop every task already in flight.
+  `
+  alter table tasks add column stage text not null default 'backlog'
+    check (stage in ('backlog','in_progress','review','testing','done'));
+  alter table tasks add column qa_task_id integer references tasks(id);
+  update tasks set stage = case when state = 'done' then 'done' else 'in_progress' end;
+  create index tasks_stage on tasks(stage, state, queued_at);
   `,
 ];
 

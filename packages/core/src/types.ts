@@ -1,6 +1,14 @@
 /** Where a task is in its life. `waiting` always has exactly one active Wait explaining why. */
 export type TaskState = "queued" | "running" | "waiting" | "done";
 
+/**
+ * Where a task sits on the board. The human moves cards; the engine moves them only when an agent
+ * finishes (In progress → Review) and when a QA child finishes (Testing → Done). Only `in_progress`
+ * tasks are run by the dispatcher.
+ */
+export type TaskStage = "backlog" | "in_progress" | "review" | "testing" | "done";
+export const TASK_STAGES: readonly TaskStage[] = ["backlog", "in_progress", "review", "testing", "done"];
+
 /** Why a task is waiting and what wakes it. */
 export type WaitKind = "decision" | "time" | "task" | "children" | "human";
 
@@ -24,6 +32,9 @@ export interface Task {
   agentOptions: Record<string, unknown>;
   parentId: number | null;
   state: TaskState;
+  stage: TaskStage;
+  /** The QA child started when this card last moved to Testing. */
+  qaTaskId: number | null;
   handover: string | null;
   result: string | null;
   createdBy: string;
@@ -78,6 +89,8 @@ export interface NewTask {
   title?: string;
   agentOptions?: Record<string, unknown>;
   parentId?: number;
+  /** Default `backlog`: the task does not run until it is moved to In progress. */
+  stage?: "backlog" | "in_progress";
   createdBy?: string;
   /** Same key + same actor returns the task created the first time. */
   requestId?: string;
