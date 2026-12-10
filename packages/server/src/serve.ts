@@ -13,6 +13,8 @@ export interface ServeOptions {
   host?: string;
   maxParallel?: number;
   turnBudget?: number;
+  /** Agent that runs the QA child when a card moves to Testing. Default: the task's own agent. */
+  qaAgent?: string;
   /** Directory with the `tjorch` executable, put on every agent's PATH. */
   binDir?: string;
   tickMs?: number;
@@ -72,7 +74,7 @@ export async function serve(options: ServeOptions): Promise<Running> {
   mkdirSync(options.dataDir, { recursive: true });
   const unlock = lockDataDir(options.dataDir);
   const db = openDb(join(options.dataDir, "tjorch.db"));
-  const engine = new Engine(db, { turnBudget: options.turnBudget });
+  const engine = new Engine(db, { turnBudget: options.turnBudget, qaAgent: options.qaAgent });
   const token = operatorToken(options.dataDir);
 
   const allowedHosts: string[] = [];

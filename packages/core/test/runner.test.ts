@@ -7,7 +7,7 @@ import { Engine, openDb, runTurn, type AgentConfig } from "../src/index.js";
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "tjorch-runner-"));
   const engine = new Engine(openDb(":memory:"));
-  const task = engine.createTask({ goal: "say hello", workspace: dir, agent: "sh" });
+  const task = engine.createTask({ goal: "say hello", workspace: dir, agent: "sh", stage: "in_progress" });
   const run = async (agent: AgentConfig, during?: () => void) => {
     const claim = engine.claimNext()!;
     const logFile = join(dir, `${claim.turn.id}.log`);

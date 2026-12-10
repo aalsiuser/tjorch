@@ -1,7 +1,7 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import type { Automation, Disposition, Task, Turn, Wait } from "@tjorch/core";
+import type { Automation, Disposition, Task, TaskStage, Turn, Wait } from "@tjorch/core";
 import { operatorToken, serve } from "@tjorch/server";
 import { api, ApiError, serverUrl } from "./client.js";
 import { dataDir, loadConfig } from "./config.js";
@@ -12,8 +12,11 @@ const HELP = `tjorch — run coding agents on tasks
   tjorch serve                                   start the server (API, dispatcher, web UI)
   tjorch open                                    print the link to the web UI
 
-  tjorch task new "<goal>" [--agent <name>] [--workspace <dir>] [--title <text>] [--parent <id>]
-  tjorch task list [--state queued|running|waiting|done]
+  tjorch task new "<goal>" [--agent <name>] [--workspace <dir>] [--title <text>] [--parent <id>] [--start]
+                                                 new tasks wait in Backlog; --start puts them straight in In progress
+  tjorch task list [--state queued|running|waiting|done] [--stage backlog|in_progress|review|testing|done]
+  tjorch task move <id> <stage> [--note "<text>"]  move the card: backlog, in_progress, review, testing, done.
+                                                 testing starts a QA task; a finished task back to in_progress needs --note
   tjorch task show <id>
   tjorch task log <id> [--turn <seq>]            output of the latest (or given) turn
   tjorch task message <id> "<text>"              tell the agent something; resumes a task waiting for you
@@ -97,7 +100,17 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
-    options: { agent: { type: "string" }, workspace: { type: "string" }, title: { type: "string" }, parent: { type: "string" }, state: { type: "string" }, turn: { type: "string" } },
+    options: {
+      agent: { type: "string" },
+      workspace: { type: "string" },
+      title: { type: "string" },
+      parent: { type: "string" },
+      state: { type: "string" },
+      stage: { type: "string" },
+      turn: { type: "string" },
+      start: { type: "boolean" },
+      note: { type: "string" },
+    },
   });
   const [first, second] = positionals;
   const out = (text: string) => process.stdout.write(text + "\n");
@@ -117,20 +130,25 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
         workspace: resolve(values.workspace ?? process.cwd()),
         title: values.title,
         parentId: values.parent ? needId(values.parent) : undefined,
+        stage: values.start ? "in_progress" : "backlog",
       };
       const { task } = await api<{ task: Task }>("POST", "/api/tasks", body);
-      out(`task ${task.id} created: ${task.title}`);
+      out(`task ${task.id} created in ${task.stage}: ${task.title}`);
       return 0;
     }
     case "list": {
-      const { tasks } = await api<{ tasks: Array<Task & { wait: Wait | null }> }>("GET", `/api/tasks${values.state ? `?state=${values.state}` : ""}`);
+      const query = new URLSearchParams();
+      if (values.state) query.set("state", values.state);
+      if (values.stage) query.set("stage", values.stage);
+      const { tasks } = await api<{ tasks: Array<Task & { wait: Wait | null }> }>("GET", `/api/tasks${query.size ? `?${query}` : ""}`);
       if (!tasks.length) out("no tasks");
-      for (const t of tasks) out(`${String(t.id).padStart(4)}  ${describeState(t, t.wait).padEnd(22)}  ${t.title}`);
+      for (const t of tasks) out(`${String(t.id).padStart(4)}  ${t.stage.padEnd(11)}  ${describeState(t, t.wait).padEnd(22)}  ${t.title}`);
       return 0;
     }
     case "show": {
       const { task, wait, turns, children } = await api<{ task: Task; wait: Wait | null; turns: Turn[]; children: Task[] }>("GET", `/api/tasks/${needId(first)}`);
       out(`task ${task.id}: ${task.title}`);
+      out(`stage:     ${task.stage}${task.qaTaskId ? `   QA: task ${task.qaTaskId}` : ""}`);
       out(`state:     ${describeState(task, wait)}`);
       out(`agent:     ${task.agent}   workspace: ${task.workspace}`);
       if (task.parentId) out(`parent:    task ${task.parentId}`);
@@ -138,7 +156,7 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
       if (task.handover) out(`handover:  ${task.handover}`);
       if (task.result) out(`result:    ${task.result}`);
       out(`\ngoal:\n${task.goal}`);
-      if (children.length) out(`\nchildren:\n${children.map((c) => `  ${c.id}  ${c.state}  ${c.title}`).join("\n")}`);
+      if (children.length) out(`\nchildren:\n${children.map((c) => `  ${c.id}  ${c.stage}  ${c.state}  ${c.title}`).join("\n")}`);
       if (turns.length) out(`\nturns:\n${turns.map((t) => `  ${t.seq}  ${t.exit ?? "running"}${t.disposition ? " → " + t.disposition.kind : ""}${t.diagnostic ? "  (" + t.diagnostic + ")" : ""}`).join("\n")}`);
       return 0;
     }
@@ -166,6 +184,11 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
       await api("POST", `/api/tasks/${needId(first)}/${command}`, {});
       out(command === "stop" ? "stop requested" : "task queued");
       return 0;
+    case "move": {
+      const { task } = await api<{ task: Task }>("POST", `/api/tasks/${needId(first)}/stage`, { stage: needText(second, "a stage (backlog, in_progress, review, testing, done)") as TaskStage, note: values.note });
+      out(`task ${task.id} is in ${task.stage}${task.stage === "testing" && task.qaTaskId ? `; QA task ${task.qaTaskId} started` : ""}`);
+      return 0;
+    }
     case "reopen":
       await api("POST", `/api/tasks/${needId(first)}/reopen`, { instructions: needText(second, "instructions") });
       out("task reopened");

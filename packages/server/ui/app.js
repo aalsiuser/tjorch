@@ -64,6 +64,109 @@ async function getMeta() {
   return (meta ??= await api("GET", "/api/meta"));
 }
 
+const STAGES = [
+  ["backlog", "Backlog"],
+  ["in_progress", "In progress"],
+  ["review", "Review"],
+  ["testing", "Testing"],
+  ["done", "Done"],
+];
+const STAGE_NAME = Object.fromEntries(STAGES);
+
+/**
+ * Moves a card. Sending a finished task back to In progress reopens it, so the agent needs a note;
+ * moving to Testing starts a QA agent, which may get one. Returns false when the human cancels.
+ */
+async function moveTask(task, stage) {
+  let note;
+  if (stage === "in_progress" && task.state === "done") {
+    note = prompt(`What should the agent change on #${task.id}? (sent as instructions when it starts again)`);
+    if (!note?.trim()) return false;
+  } else if (stage === "testing") {
+    note = prompt(`Anything the QA agent should check on #${task.id}? (optional)`, "");
+    if (note === null) return false;
+  }
+  try {
+    await api("POST", `/api/tasks/${task.id}/stage`, { stage, note: note || undefined });
+  } catch (err) {
+    alert(err.message);
+    return false;
+  }
+  return true;
+}
+
+let dragging = null;
+async function boardView() {
+  const { tasks } = await api("GET", "/api/tasks");
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const needs = tasks.filter((t) => t.state === "waiting" && t.wait && t.wait.kind in NEEDS);
+  const cards = tasks.filter((t) => t.parentId === null);
+  const column = ([stage, name]) => {
+    const list = cards.filter((t) => t.stage === stage).sort((a, b) => (stage === "done" ? b.updatedAt.localeCompare(a.updatedAt) : a.id - b.id));
+    const shown = stage === "done" ? list.slice(0, 30) : list;
+    const col = h(
+      "section",
+      {
+        class: "column",
+        ondragover: (e) => {
+          if (!dragging || dragging.stage === stage) return;
+          e.preventDefault();
+          col.classList.add("over");
+        },
+        ondragleave: () => col.classList.remove("over"),
+        ondrop: async (e) => {
+          e.preventDefault();
+          col.classList.remove("over");
+          const task = dragging;
+          dragging = null;
+          if (task && task.stage !== stage && (await moveTask(task, stage))) render();
+        },
+      },
+      h("h2", null, `${name} · ${list.length}`),
+      shown.map((t) => card(t, byId)),
+      !shown.length && h("div", { class: "column-empty" }, stage === "backlog" ? "New tasks wait here until you drag them to In progress." : "—"),
+    );
+    return col;
+  };
+  return h(
+    "div",
+    null,
+    needs.length > 0 && [h("h2", null, `Needs you · ${needs.length}`), h("div", { class: "panel" }, needs.map((t) => taskRow(t, t.wait)))],
+    h("div", { class: "board" }, STAGES.map(column)),
+  );
+}
+
+function card(task, byId) {
+  const qa = task.qaTaskId ? byId.get(task.qaTaskId) : null;
+  const open = [...byId.values()].filter((c) => c.parentId === task.id && c.state !== "done" && c.id !== task.qaTaskId).length;
+  const sub = task.state === "waiting" && task.wait ? (task.wait.question ?? task.wait.reason) : task.state === "done" ? task.result : null;
+  return h(
+    "a",
+    {
+      class: "card",
+      href: `#/task/${task.id}`,
+      draggable: "true",
+      ondragstart: (e) => {
+        dragging = task;
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", String(task.id));
+      },
+      ondragend: () => (dragging = null),
+    },
+    h("div", { class: "card-top" }, h("span", { class: "id" }, `#${task.id}`), task.state !== "done" && !(task.stage === "backlog" && task.state === "queued") && badge(task, task.wait)),
+    h("div", { class: "card-title" }, task.title),
+    sub && h("div", { class: "card-sub" }, sub),
+    h(
+      "div",
+      { class: "card-foot" },
+      h("span", null, task.agent),
+      open > 0 && h("span", null, `${open} subtask${open === 1 ? "" : "s"} open`),
+      qa && task.stage === "testing" && h("span", { class: qa.state === "waiting" ? "qa-bad" : "" }, `QA #${qa.id} ${stateLabel(qa, qa.wait)}`),
+      h("span", null, ago(task.updatedAt)),
+    ),
+  );
+}
+
 async function tasksView() {
   const { tasks } = await api("GET", "/api/tasks");
   const groups = [
@@ -141,6 +244,14 @@ async function taskView(id) {
     "div",
     null,
     h("h1", null, `#${task.id} ${task.title}`),
+    h(
+      "div",
+      { class: "stages" },
+      STAGES.map(([stage, name]) =>
+        h("button", { class: stage === task.stage ? "primary" : "", disabled: stage === task.stage, onclick: async () => (await moveTask(task, stage)) && render() }, name),
+      ),
+    ),
+    task.qaTaskId && h("div", { class: "meta" }, h("a", { href: `#/task/${task.qaTaskId}` }, `QA task #${task.qaTaskId}`)),
     h("div", { class: "meta" }, badge(task, wait), h("span", null, `agent ${task.agent}`), h("span", null, task.workspace), task.parentId && h("a", { href: `#/task/${task.parentId}` }, `child of #${task.parentId}`), h("span", null, `updated ${ago(task.updatedAt)}`)),
     needs,
     task.result && h("div", { class: "panel box" }, h("strong", null, "Result"), h("div", { class: "text" }, task.result)),
@@ -201,6 +312,7 @@ async function newTaskView() {
   const workspace = h("input", { required: true, placeholder: "/path/to/the/project", value: localStorage.getItem("tjorch.workspace") ?? "" });
   const agent = h("select", null, agents.map((a) => h("option", { value: a, selected: a === defaultAgent }, a)));
   const title = h("input", { placeholder: "Optional — defaults to the first line of the goal" });
+  const start = h("input", { type: "checkbox" });
   const error = h("div", { class: "error" });
   return h(
     "form",
@@ -209,7 +321,7 @@ async function newTaskView() {
       onsubmit: async (e) => {
         e.preventDefault();
         try {
-          const { task } = await api("POST", "/api/tasks", { goal: goal.value, workspace: workspace.value, agent: agent.value, title: title.value || undefined });
+          const { task } = await api("POST", "/api/tasks", { goal: goal.value, workspace: workspace.value, agent: agent.value, title: title.value || undefined, stage: start.checked ? "in_progress" : "backlog" });
           localStorage.setItem("tjorch.workspace", workspace.value);
           location.hash = `#/task/${task.id}`;
         } catch (err) {
@@ -226,6 +338,7 @@ async function newTaskView() {
     agent,
     h("label", null, "Title"),
     title,
+    h("label", { class: "check" }, start, " Start now (skip Backlog)"),
     error,
     h("div", { class: "actions" }, h("button", { class: "primary" }, "Create task"), h("a", { class: "button", href: "#/" }, "Cancel")),
   );
@@ -322,14 +435,18 @@ async function render({ keepForms = false } = {}) {
   const route = location.hash.replace(/^#/, "") || "/";
   // A background refresh must not wipe what the user is typing.
   if (keepForms && app.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
-  for (const link of document.querySelectorAll("[data-nav]")) link.classList.toggle("active", (link.dataset.nav === "automations") === route.startsWith("/automations"));
+  if (keepForms && dragging) return;
+  const section = route.startsWith("/automations") ? "automations" : route === "/list" ? "list" : route === "/" ? "board" : null;
+  for (const link of document.querySelectorAll("[data-nav]")) link.classList.toggle("active", link.dataset.nav === section);
+  app.classList.toggle("wide", route === "/");
   let view;
   try {
     const task = /^\/task\/(\d+)$/.exec(route);
     if (task) view = await taskView(Number(task[1]));
     else if (route === "/new") view = keepForms ? null : await newTaskView();
     else if (route === "/automations") view = await automationsView();
-    else view = await tasksView();
+    else if (route === "/list") view = await tasksView();
+    else view = await boardView();
   } catch (err) {
     view = err.unauthorized ? tokenView() : h("div", { class: "panel box error" }, err.message);
   }

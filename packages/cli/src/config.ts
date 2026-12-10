@@ -10,6 +10,7 @@ export interface Config {
   maxParallel: number;
   turnBudget: number;
   defaultAgent: string;
+  qaAgent?: string;
   agents: Record<string, AgentConfig>;
   plugins: string[];
   plugin: Record<string, Record<string, unknown>>;
@@ -22,6 +23,7 @@ host = "127.0.0.1"
 maxParallel = 2        # turns running at the same time
 turnBudget = 50        # turns a task may use before it is handed back to you
 defaultAgent = "claude"
+# qaAgent = "claude"   # agent for the QA task started when a card moves to Testing (default: the task's agent)
 plugins = []           # npm packages or paths (relative to this directory) of tjorch plugins
 
 # An agent is a program. It receives the turn brief on stdin, or in place of {prompt}.
@@ -60,6 +62,7 @@ export function loadConfig(dir = dataDir()): Config {
     maxParallel: raw.maxParallel ?? 2,
     turnBudget: raw.turnBudget ?? 50,
     defaultAgent: raw.defaultAgent ?? Object.keys(agents)[0] ?? "claude",
+    qaAgent: raw.qaAgent,
     agents,
     plugins: raw.plugins ?? [],
     plugin: raw.plugin ?? {},

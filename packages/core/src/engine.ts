@@ -10,6 +10,8 @@ import {
   type NewTask,
   type Task,
   type TaskEvent,
+  type TaskStage,
+  TASK_STAGES,
   type Turn,
   type TurnExit,
   type Wait,
@@ -19,6 +21,8 @@ import {
 export interface EngineOptions {
   /** A task that has used this many turns is handed back to the human instead of running again. */
   turnBudget?: number;
+  /** Agent for the QA child started when a card moves to Testing. Default: the task's own agent. */
+  qaAgent?: string;
   /** Clock, injectable for tests. */
   now?: () => Date;
 }
@@ -39,11 +43,13 @@ const hash = (token: string) => createHash("sha256").update(token).digest("hex")
 export class Engine {
   private readonly turnBudget: number;
   private readonly now: () => Date;
+  private readonly qaAgent: string | undefined;
   private listeners: Array<(event: TaskEvent) => void> = [];
 
   constructor(private readonly db: DatabaseSync, options: EngineOptions = {}) {
     this.turnBudget = options.turnBudget ?? 50;
     this.now = options.now ?? (() => new Date());
+    this.qaAgent = options.qaAgent;
   }
 
   /** Called after each committed event. Listener errors never affect the command. */
@@ -56,6 +62,8 @@ export class Engine {
   createTask(input: NewTask): Task {
     const actor = input.createdBy ?? "local";
     if (!input.goal.trim()) throw new CommandError("invalid_input", "goal must not be empty");
+    const stage = input.stage ?? "backlog";
+    if (stage !== "backlog" && stage !== "in_progress") throw new CommandError("invalid_input", "a new task starts in backlog or in_progress");
     return this.tx(() => {
       if (input.requestId) {
         const seen = this.db.prepare("select result from receipts where actor = ? and request_id = ?").get(actor, input.requestId) as
@@ -76,15 +84,15 @@ export class Engine {
       const title = input.title?.trim() || input.goal.trim().split("\n")[0]!.slice(0, 80);
       const res = this.db
         .prepare(
-          `insert into tasks (title, goal, workspace, agent, agent_options, parent_id, state, created_by, created_at, updated_at, queued_at)
-           values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
+          `insert into tasks (title, goal, workspace, agent, agent_options, parent_id, state, stage, created_by, created_at, updated_at, queued_at)
+           values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
         )
-        .run(title, input.goal, workspace, input.agent, JSON.stringify(input.agentOptions ?? {}), input.parentId ?? null, actor, at, at, at);
+        .run(title, input.goal, workspace, input.agent, JSON.stringify(input.agentOptions ?? {}), input.parentId ?? null, stage, actor, at, at, at);
       const id = Number(res.lastInsertRowid);
       if (input.requestId) {
         this.db.prepare("insert into receipts (actor, request_id, result, at) values (?, ?, ?, ?)").run(actor, input.requestId, String(id), at);
       }
-      this.emit(id, null, actor, "task.created", { parentId: input.parentId ?? null });
+      this.emit(id, null, actor, "task.created", { parentId: input.parentId ?? null, stage });
       return this.getTask(id);
     });
   }
@@ -150,10 +158,41 @@ export class Engine {
       const task = this.getTask(taskId);
       if (task.state !== "done") throw new CommandError("invalid_state", `task is ${task.state}, not done`);
       if (!instructions.trim()) throw new CommandError("invalid_input", "instructions must not be empty");
-      this.emit(taskId, null, actor, "message", { text: instructions });
-      this.refillBudget(taskId);
-      this.setState(taskId, "queued", { result: null });
-      this.emit(taskId, null, actor, "task.reopened", {});
+      this.reopenInternal(task, instructions, actor);
+      return this.getTask(taskId);
+    });
+  }
+
+  /**
+   * Moves a card on the board. The human owns these moves; the engine only moves a card itself when
+   * an agent finishes (to Review) and when a QA child finishes (to Done).
+   *
+   * - Backlog: a task that is not running and not finished; it stays out of the dispatcher.
+   * - In progress: from Backlog it becomes runnable; from Review, Testing or Done it is reopened and
+   *   `note` (required then) is delivered to the agent as instructions.
+   * - Review, Testing, Done: only for a task whose agent has finished. Testing starts a QA child.
+   */
+  move(taskId: number, to: TaskStage, note?: string, actor = "local"): Task {
+    if (!TASK_STAGES.includes(to)) throw new CommandError("invalid_input", `unknown stage "${to}"; use one of ${TASK_STAGES.join(", ")}`);
+    const text = note?.trim() ? note : undefined;
+    return this.tx(() => {
+      const task = this.getTask(taskId);
+      const from = task.stage;
+      if (from === to) return task;
+      if (to === "backlog") {
+        if (task.state === "running") throw new CommandError("invalid_state", "the task is running; stop the turn before moving it to backlog");
+        if (task.state === "done") throw new CommandError("invalid_state", "the task is finished; move it to in_progress with a note to continue it");
+      } else if (to === "in_progress") {
+        if (task.state === "done" && !text) throw new CommandError("invalid_input", "moving a finished task back to in_progress needs a note for the agent");
+      } else if (task.state !== "done") {
+        throw new CommandError("invalid_state", `the agent has not finished this task (it is ${task.state}); it cannot move to ${to}`);
+      }
+      if (from === "testing") this.cancelQa(task, actor);
+      this.setStage(taskId, to);
+      this.emit(taskId, null, actor, "task.moved", { from, to, note: text ?? null });
+      if (to === "in_progress" && task.state === "done") this.reopenInternal(this.getTask(taskId), text!, actor);
+      else if (to === "in_progress" && text) this.emit(taskId, null, actor, "message", { text });
+      if (to === "testing") this.startQa(this.getTask(taskId), text, actor);
       return this.getTask(taskId);
     });
   }
@@ -167,7 +206,7 @@ export class Engine {
         // Oldest queued task whose workspace no other agent is working in right now.
         const row = this.db
           .prepare(
-            `select id, budget_from_seq from tasks t where state = 'queued'
+            `select id, budget_from_seq from tasks t where state = 'queued' and stage = 'in_progress'
                and not exists (select 1 from tasks r where r.state = 'running' and r.workspace = t.workspace)
              order by queued_at, id limit 1`,
           )
@@ -231,6 +270,7 @@ export class Engine {
         agent: input.agent ?? parent.agent,
         workspace: input.workspace ?? parent.workspace,
         parentId: parent.id,
+        stage: "in_progress",
         createdBy: `task ${parent.id}`,
       });
     });
@@ -354,7 +394,7 @@ export class Engine {
   /** Creates a task from the automation right now, outside its schedule. */
   runAutomation(id: number, actor = "local"): Task {
     const a = this.getAutomation(id);
-    return this.createTask({ title: a.title, goal: a.goal, agent: a.agent, workspace: a.workspace, createdBy: `${actor} via automation ${a.id}` });
+    return this.createTask({ title: a.title, goal: a.goal, agent: a.agent, workspace: a.workspace, stage: "in_progress", createdBy: `${actor} via automation ${a.id}` });
   }
 
   /**
@@ -369,7 +409,7 @@ export class Engine {
       for (const a of this.listAutomations()) {
         if (!a.enabled || a.lastSlot === slot || !cronMatches(a.schedule, now)) continue;
         this.db.prepare("update automations set last_slot = ? where id = ?").run(slot, a.id);
-        created.push(this.createTask({ title: a.title, goal: a.goal, agent: a.agent, workspace: a.workspace, createdBy: `automation ${a.id}`, requestId: `automation:${a.id}:${slot}` }));
+        created.push(this.createTask({ title: a.title, goal: a.goal, agent: a.agent, workspace: a.workspace, stage: "in_progress", createdBy: `automation ${a.id}`, requestId: `automation:${a.id}:${slot}` }));
       }
       return created;
     });
@@ -395,10 +435,11 @@ export class Engine {
     return rowToTask(row);
   }
 
-  listTasks(filter: { state?: Task["state"]; parentId?: number } = {}): Task[] {
+  listTasks(filter: { state?: Task["state"]; stage?: TaskStage; parentId?: number } = {}): Task[] {
     const where: string[] = [];
     const args: Array<string | number> = [];
     if (filter.state) (where.push("state = ?"), args.push(filter.state));
+    if (filter.stage) (where.push("stage = ?"), args.push(filter.stage));
     if (filter.parentId !== undefined) (where.push("parent_id = ?"), args.push(filter.parentId));
     const sql = `select * from tasks ${where.length ? "where " + where.join(" and ") : ""} order by id desc`;
     return (this.db.prepare(sql).all(...args) as Array<Record<string, unknown>>).map(rowToTask);
@@ -480,6 +521,7 @@ export class Engine {
       case "done":
         this.setState(taskId, "done", { result: d.result });
         this.emit(taskId, null, "agent", "task.done", {});
+        this.finishStage(this.getTask(taskId));
         break;
       case "ask":
         this.park(taskId, "decision", { reason: d.question, question: d.question, options: d.options ?? null }, "agent");
@@ -493,6 +535,80 @@ export class Engine {
         else this.park(taskId, "time", { reason: d.reason, wakeAt: d.until! }, "agent");
         break;
     }
+  }
+
+  /**
+   * Where a card goes when its agent says done. A top-level task goes to Review for the human. A
+   * child goes straight to Done: its parent's card is what the human reviews. A QA child that passes
+   * also moves the card it tested from Testing to Done.
+   */
+  private finishStage(task: Task): void {
+    if (task.stage !== "in_progress") return;
+    const to: TaskStage = task.parentId === null ? "review" : "done";
+    this.setStage(task.id, to);
+    this.emit(task.id, null, "tjorch", "task.moved", { from: "in_progress", to, note: null });
+    const tested = this.db.prepare("select id from tasks where qa_task_id = ? and stage = 'testing'").get(task.id) as { id: number } | undefined;
+    if (tested) {
+      this.setStage(tested.id, "done");
+      this.emit(tested.id, null, "tjorch", "task.moved", { from: "testing", to: "done", note: `QA task ${task.id} passed: ${task.result ?? ""}` });
+    }
+  }
+
+  private startQa(task: Task, note: string | undefined, actor: string): void {
+    const parts = [
+      `You are the tester for task ${task.id} ("${task.title}"). Check that its work does what the goal below asks: run the tests, try the change the way a user would, read the diff. Do not fix the work yourself; report what you find.`,
+      "",
+      `## Goal of task ${task.id}`,
+      task.goal,
+      "",
+      "## What its agent reported",
+      task.result ?? "(no result)",
+    ];
+    if (note) parts.push("", "## Note from the human", note);
+    parts.push(
+      "",
+      "## How to finish",
+      `- It passes: \`tjorch turn done "<what you checked>"\`. That moves task ${task.id} to Done.`,
+      `- Something fails: \`tjorch turn handback "<what fails and how to reproduce it>"\`. The human then sends task ${task.id} back to In progress.`,
+    );
+    const qa = this.createTask({
+      title: `QA: ${task.title}`.slice(0, 80),
+      goal: parts.join("\n"),
+      agent: this.qaAgent ?? task.agent,
+      workspace: task.workspace,
+      parentId: task.id,
+      stage: "in_progress",
+      createdBy: actor,
+    });
+    this.db.prepare("update tasks set qa_task_id = ? where id = ?").run(qa.id, task.id);
+    this.emit(task.id, null, actor, "task.qa_started", { qaTaskId: qa.id });
+  }
+
+  /** A card leaving Testing by hand: its QA child no longer decides anything, so it stops running. */
+  private cancelQa(task: Task, actor: string): void {
+    if (task.qaTaskId === null) return;
+    const qa = this.getTask(task.qaTaskId);
+    if (qa.state === "running") this.stop(qa.id, actor);
+    else if (qa.state === "queued" && qa.stage === "in_progress") {
+      this.setStage(qa.id, "backlog");
+      this.emit(qa.id, null, actor, "task.moved", { from: "in_progress", to: "backlog", note: `task ${task.id} left testing` });
+    }
+  }
+
+  /** Sends a finished task back to work: the instructions reach the agent, the card goes to In progress. */
+  private reopenInternal(task: Task, instructions: string, actor: string): void {
+    this.emit(task.id, null, actor, "message", { text: instructions });
+    this.refillBudget(task.id);
+    this.setState(task.id, "queued", { result: null });
+    if (task.stage !== "in_progress") {
+      this.setStage(task.id, "in_progress");
+      this.emit(task.id, null, actor, "task.moved", { from: task.stage, to: "in_progress", note: instructions });
+    }
+    this.emit(task.id, null, actor, "task.reopened", {});
+  }
+
+  private setStage(taskId: number, stage: TaskStage): void {
+    this.db.prepare("update tasks set stage = ?, updated_at = ?, revision = revision + 1 where id = ?").run(stage, this.stamp(), taskId);
   }
 
   private park(
@@ -667,6 +783,8 @@ function rowToTask(r: Record<string, unknown>): Task {
     agentOptions: JSON.parse(r.agent_options as string),
     parentId: (r.parent_id as number | null) ?? null,
     state: r.state as Task["state"],
+    stage: r.stage as TaskStage,
+    qaTaskId: (r.qa_task_id as number | null) ?? null,
     handover: (r.handover as string | null) ?? null,
     result: (r.result as string | null) ?? null,
     createdBy: r.created_by as string,

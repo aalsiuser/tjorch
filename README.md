@@ -2,8 +2,8 @@
 
 Run coding agents on tasks. One server, one SQLite file, any agent CLI.
 
-You give tjorch a task with a goal. It starts an agent (Claude Code, Codex, or any other CLI) in
-your workspace. The agent works in *turns*, and **every turn must end with an explicit next
+You give tjorch a task with a goal. When you move it to In progress, it starts an agent (Claude
+Code, Codex, or any other CLI) in your workspace. The agent works in *turns*, and **every turn must end with an explicit next
 action**: continue, ask you something, wait, hand back, or done. If an agent crashes or forgets,
 the task comes to you with the reason — tjorch never guesses and never silently retries.
 
@@ -28,6 +28,7 @@ In another terminal, in the directory the agent should work in:
 
 ```sh
 tjorch task new "Add a --json flag to the export command and cover it with a test"
+tjorch task move 1 in_progress   # or create it with --start
 tjorch task list
 tjorch task show 1
 tjorch task log 1
@@ -41,6 +42,27 @@ tjorch task list --state waiting
 tjorch task answer 1 "Use the existing serializer"
 tjorch task message 1 "Also update the README"
 ```
+
+## The board
+
+Every task is a card in one of five columns: **Backlog**, **In progress**, **Review**, **Testing**,
+**Done**. Only In progress runs.
+
+- New tasks wait in Backlog. Drag them (web UI) or `tjorch task move <id> in_progress`.
+- When the agent says done, the card goes to Review.
+- Moving it to Testing starts a QA agent on a child task. If QA passes, the card goes to Done. If it
+  fails, the QA task waits for you with the reason.
+- Drag a card from Review, Testing or Done back to In progress with a note (`--note "…"`), and the
+  agent picks the task up again with your note.
+
+```sh
+tjorch task move 1 testing --note "Try it with an empty file too"
+tjorch task move 1 in_progress --note "The header row is missing"
+tjorch task list --stage review
+```
+
+Tasks that agents create for themselves, automation tasks and QA tasks start in In progress. Set
+`qaAgent = "<name>"` in `config.toml` to use a different agent for QA.
 
 ## How a turn ends
 
@@ -87,7 +109,7 @@ tjorch automation list
 tjorch automation run 1
 ```
 
-A schedule creates ordinary tasks. Nothing else about them is special.
+A schedule creates ordinary tasks, which start in In progress. Nothing else about them is special.
 
 ## Plugins
 

@@ -30,9 +30,10 @@ export interface PluginApi {
 }
 
 export interface TaskCommands {
-  create(input: { goal: string; workspace: string; agent: string; title?: string; parentId?: number; requestId?: string }): PluginTask;
+  /** New tasks start in `backlog` unless `stage: "in_progress"` is given. */
+  create(input: { goal: string; workspace: string; agent: string; title?: string; parentId?: number; stage?: "backlog" | "in_progress"; requestId?: string }): PluginTask;
   get(id: number): PluginTask;
-  list(filter?: { state?: PluginTask["state"]; parentId?: number }): PluginTask[];
+  list(filter?: { state?: PluginTask["state"]; stage?: PluginTask["stage"]; parentId?: number }): PluginTask[];
   /** The open wait of a task: why it is waiting, and the question if it needs a decision. */
   wait(id: number): PluginWait | null;
   message(id: number, text: string): PluginTask;
@@ -40,6 +41,8 @@ export interface TaskCommands {
   resume(id: number): PluginTask;
   stop(id: number): PluginTask;
   reopen(id: number, instructions: string): PluginTask;
+  /** Moves the card on the board; same rules as `tjorch task move`. */
+  move(id: number, stage: PluginTask["stage"], note?: string): PluginTask;
 }
 
 export interface PluginTask {
@@ -50,6 +53,10 @@ export interface PluginTask {
   agent: string;
   parentId: number | null;
   state: "queued" | "running" | "waiting" | "done";
+  /** Board column. Only `in_progress` tasks run. */
+  stage: "backlog" | "in_progress" | "review" | "testing" | "done";
+  /** QA child started when the card last moved to Testing. */
+  qaTaskId: number | null;
   handover: string | null;
   result: string | null;
   createdBy: string;
@@ -67,7 +74,8 @@ export interface PluginWait {
 
 /**
  * Event kinds in version 1: task.created, task.waiting, task.woken, task.done, task.reopened,
- * turn.started, turn.disposition, turn.stop_requested, turn.ended, message, decision.answered.
+ * turn.started, turn.disposition, turn.stop_requested, turn.ended, message, decision.answered,
+ * task.moved (payload: from, to, note), task.qa_started (payload: qaTaskId).
  * New kinds may be added in a minor release; ignore the ones you do not know.
  */
 export interface PluginEvent {

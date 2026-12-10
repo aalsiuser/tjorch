@@ -53,6 +53,7 @@ export async function loadPlugins(options: {
         resume: (id) => engine.resume(id, actor),
         stop: (id) => engine.stop(id, actor),
         reopen: (id, instructions) => engine.reopen(id, instructions, actor),
+        move: (id, stage, note) => engine.move(id, stage, note, actor),
       },
     };
     await plugin.register(api);

@@ -99,16 +99,32 @@ const state = (id: number) => server.engine.getTask(id).state;
 describe("tjorch end to end", () => {
   it("runs a task created from the CLI to done", async () => {
     await start();
-    expect(await tjorch("task", "new", "write the changelog", "--agent", "fake")).toContain("task 1 created");
+    expect(await tjorch("task", "new", "write the changelog", "--agent", "fake", "--start")).toContain("task 1 created");
     await until(() => state(1) === "done", "task done");
     expect(server.engine.getTask(1).result).toBe("did: 1");
-    expect(await tjorch("task", "list")).toMatch(/1\s+done\s+write the changelog/);
+    expect(await tjorch("task", "list")).toMatch(/1\s+review\s+done\s+write the changelog/);
     expect(await tjorch("task", "log", "1")).toContain("## Goal\nwrite the changelog");
+  });
+
+  it("walks a card across the board: backlog, in progress, review, testing with a QA agent, done", async () => {
+    await start();
+    expect(await tjorch("task", "new", "write the changelog", "--agent", "fake")).toContain("task 1 created in backlog");
+    await new Promise((r) => setTimeout(r, 150));
+    expect(state(1)).toBe("queued"); // the dispatcher leaves backlog alone
+    await tjorch("task", "move", "1", "in_progress");
+    await until(() => server.engine.getTask(1).stage === "review", "card in review");
+    expect(await tjorch("task", "list", "--stage", "review")).toMatch(/1\s+review\s+done\s+write the changelog/);
+    expect(await tjorch("task", "move", "1", "testing", "--note", "check the dates")).toContain("QA task 2 started");
+    await until(() => server.engine.getTask(1).stage === "done", "QA passed, card done");
+    expect(server.engine.getTask(2)).toMatchObject({ parentId: 1, state: "done", result: "did: 2" });
+    await expect(tjorch("task", "move", "1", "in_progress")).rejects.toThrow(/needs a note/);
+    await tjorch("task", "move", "1", "in_progress", "--note", "add the 1.1 entry");
+    await until(() => server.engine.getTask(1).stage === "review", "back in review after the second pass");
   });
 
   it("asks the human, takes the answer and finishes", async () => {
     await start();
-    await tjorch("task", "new", "ASK then paint", "--agent", "fake");
+    await tjorch("task", "new", "ASK then paint", "--agent", "fake", "--start");
     await until(() => state(1) === "waiting", "decision");
     expect(await tjorch("task", "show", "1")).toContain("decision — Which colour? [red | blue]");
     await tjorch("task", "answer", "1", "blue");
@@ -118,14 +134,14 @@ describe("tjorch end to end", () => {
 
   it("reminds an agent that forgot to say what is next", async () => {
     await start();
-    await tjorch("task", "new", "FORGET the protocol", "--agent", "fake");
+    await tjorch("task", "new", "FORGET the protocol", "--agent", "fake", "--start");
     await until(() => state(1) === "done", "task done");
     expect(server.engine.listTurns(1).map((t) => [t.reminder, t.disposition?.kind ?? null])).toEqual([[false, null], [true, "done"]]);
   });
 
   it("lets a parent create children and resumes it when they are done", async () => {
     await start();
-    await tjorch("task", "new", "PARENT job", "--agent", "fake", "--workspace", workspace);
+    await tjorch("task", "new", "PARENT job", "--agent", "fake", "--start", "--workspace", workspace);
     await until(() => state(1) === "done", "parent done");
     const children = server.engine.listTasks({ parentId: 1 });
     expect(children.map((c) => c.state)).toEqual(["done", "done"]);
@@ -134,7 +150,7 @@ describe("tjorch end to end", () => {
 
   it("hands a crashed turn to the human, who can send it back to work", async () => {
     await start();
-    await tjorch("task", "new", "CRASH please", "--agent", "fake");
+    await tjorch("task", "new", "CRASH please", "--agent", "fake", "--start");
     await until(() => state(1) === "waiting", "handed back");
     expect(await tjorch("task", "show", "1")).toContain('the turn failed: exit code 7');
     expect(await tjorch("task", "list", "--state", "waiting")).toContain("needs you");
@@ -151,7 +167,7 @@ describe("tjorch end to end", () => {
 
   it("feeds plugins every event in order, again after a failure, and lets them act", async () => {
     await start(true);
-    await tjorch("task", "new", "ASK then paint", "--agent", "fake");
+    await tjorch("task", "new", "ASK then paint", "--agent", "fake", "--start");
     await until(() => state(1) === "done", "the plugin answered and the task finished");
     // The handler failed once on task.done. Nothing else happens on the server; the retry must come by itself.
     const log = () => readFileSync(join(home, "events.log"), "utf8").trim().split("\n");
@@ -166,7 +182,7 @@ describe("tjorch end to end", () => {
 
   it("gives an agent no operator rights: it can end its turn and create children, nothing else", async () => {
     await start();
-    await tjorch("task", "new", "SNOOP around", "--agent", "fake");
+    await tjorch("task", "new", "SNOOP around", "--agent", "fake", "--start");
     await until(() => state(1) === "done", "task done");
     const log = await tjorch("task", "log", "1");
     expect(log).toContain('"task list" is for the human');
