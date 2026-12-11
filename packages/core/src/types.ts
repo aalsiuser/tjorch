@@ -113,6 +113,28 @@ export interface Automation {
 
 export type NewAutomation = Pick<Automation, "schedule" | "goal" | "agent" | "workspace"> & { title?: string };
 
+/** A file the human gave a task (a screenshot, a log, a PDF). Stored on disk; the brief lists its path. */
+export interface Attachment {
+  id: number;
+  taskId: number;
+  /** The `attachment.added` event; the brief marks attachments after the last delivered one as new. */
+  eventId: number;
+  name: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  /** Absolute path on the server's disk, readable by the agent. */
+  path: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface NewAttachment {
+  name: string;
+  mime?: string;
+  data: Uint8Array;
+}
+
 /** Thrown for a command that is not valid in the task's current state. */
 export class CommandError extends Error {
   constructor(public readonly code: "not_found" | "invalid_state" | "invalid_input" | "forbidden", message: string) {

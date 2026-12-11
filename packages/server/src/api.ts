@@ -24,7 +24,12 @@ const UI_FILES: Record<string, [file: string, type: string]> = {
   "/style.css": ["style.css", "text/css; charset=utf-8"],
 };
 
-type Handler = (ctx: { params: Record<string, string>; query: URLSearchParams; body: any; res: ServerResponse; actor: string }) => unknown;
+type Handler = (ctx: { params: Record<string, string>; query: URLSearchParams; body: any; res: ServerResponse; actor: string; headers: IncomingMessage["headers"] }) => unknown;
+
+/** Largest upload: one attachment. JSON bodies stay at 1 MB. */
+const MAX_UPLOAD = 25 * 1024 * 1024;
+/** Shown in the browser; anything else is downloaded, never rendered on the UI's origin. */
+const INLINE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "text/plain", "application/pdf"]);
 
 const same = (a: string, b: string) => {
   const ha = createHash("sha256").update(a).digest();
@@ -39,11 +44,11 @@ const same = (a: string, b: string) => {
  */
 export function createApi(options: ApiOptions): Server {
   const { engine } = options;
-  const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler; agent?: boolean }> = [];
-  const route = (method: string, path: string, handler: Handler, agent = false) => {
+  const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler; agent?: boolean; raw?: boolean }> = [];
+  const route = (method: string, path: string, handler: Handler, agent = false, raw = false) => {
     const keys: string[] = [];
     const pattern = new RegExp("^" + path.replace(/:(\w+)/g, (_, k) => (keys.push(k), "(\\d+)")) + "$");
-    routes.push({ method, pattern, keys, handler, agent });
+    routes.push({ method, pattern, keys, handler, agent, raw });
   };
   const id = (params: Record<string, string>, key = "id") => Number(params[key]);
 
@@ -64,6 +69,7 @@ export function createApi(options: ApiOptions): Server {
       wait: engine.activeWait(task.id),
       turns: engine.listTurns(task.id),
       children: engine.listTasks({ parentId: task.id }),
+      attachments: engine.listAttachments(task.id),
       events: engine.events({ taskId: task.id, limit: 2000 }),
     };
   });
@@ -73,6 +79,31 @@ export function createApi(options: ApiOptions): Server {
   route("POST", "/api/tasks/:id/stop", ({ params, actor }) => ({ task: engine.stop(id(params), actor) }));
   route("POST", "/api/tasks/:id/stage", ({ params, body, actor }) => ({ task: engine.move(id(params), String(body.stage ?? "") as TaskStage, body.note === undefined ? undefined : String(body.note), actor) }));
   route("POST", "/api/tasks/:id/reopen", ({ params, body, actor }) => ({ task: engine.reopen(id(params), String(body.instructions ?? ""), actor) }));
+  // The body is the file itself; `?name=` is its file name, Content-Type its type.
+  route(
+    "POST",
+    "/api/tasks/:id/attachments",
+    ({ params, query, body, headers, actor }) => ({
+      attachment: engine.addAttachment(id(params), { name: query.get("name") ?? "file", mime: String(headers["content-type"] ?? ""), data: body as Buffer }, actor),
+    }),
+    false,
+    true,
+  );
+  route("GET", "/api/attachments/:id/content", ({ params, res }) => {
+    const a = engine.getAttachment(id(params));
+    if (!existsSync(a.path)) throw new CommandError("not_found", `the file of attachment ${a.id} is gone`);
+    const inline = INLINE_TYPES.has(a.mime);
+    res.writeHead(200, {
+      "content-type": inline ? a.mime : "application/octet-stream",
+      "content-length": a.size,
+      "content-disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(a.name)}`,
+      "content-security-policy": "default-src 'none'; sandbox",
+      "x-content-type-options": "nosniff",
+      "cache-control": "private, max-age=86400",
+    });
+    createReadStream(a.path).pipe(res);
+    return undefined;
+  });
   route("GET", "/api/events", ({ query }) => ({ events: engine.events({ after: Number(query.get("after") ?? 0), limit: 500 }) }));
   route("GET", "/api/turns/:id/log", ({ params, res }) => {
     engine.getTurn(id(params));
@@ -110,7 +141,7 @@ export function createApi(options: ApiOptions): Server {
       // The UI itself is static and holds no data; everything it shows comes from the API below.
       const ui = req.method === "GET" ? UI_FILES[url.pathname] : undefined;
       if (ui) {
-        res.writeHead(200, { "content-type": ui[1], "cache-control": "no-cache", "content-security-policy": "default-src 'self'; frame-ancestors 'none'", "x-content-type-options": "nosniff" });
+        res.writeHead(200, { "content-type": ui[1], "cache-control": "no-cache", "content-security-policy": "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'", "x-content-type-options": "nosniff" });
         return void createReadStream(join(UI_DIR, ui[0])).pipe(res);
       }
       const match = routes.map((r) => ({ r, m: r.method === req.method ? r.pattern.exec(url.pathname) : null })).find((x) => x.m);
@@ -118,8 +149,8 @@ export function createApi(options: ApiOptions): Server {
       const bearer = (req.headers.authorization ?? "").replace(/^Bearer /, "");
       if (!match.r.agent && !same(bearer, options.operatorToken)) return send(res, 401, { error: "operator token required" });
       const params = Object.fromEntries(match.r.keys.map((k, i) => [k, match.m![i + 1]!]));
-      const body = req.method === "POST" ? await readJson(req) : {};
-      const result = match.r.handler({ params, query: url.searchParams, body, res, actor: String(req.headers["x-tjorch-actor"] ?? "local") });
+      const body = req.method !== "POST" ? {} : match.r.raw ? await readBody(req, MAX_UPLOAD) : await readJson(req);
+      const result = match.r.handler({ params, query: url.searchParams, body, res, headers: req.headers, actor: String(req.headers["x-tjorch-actor"] ?? "local") });
       if (result !== undefined) send(res, 200, result);
     } catch (err) {
       if (err instanceof CommandError) {
@@ -138,14 +169,19 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-async function readJson(req: IncomingMessage): Promise<any> {
+async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+  if (Number(req.headers["content-length"] ?? 0) > limit) throw new CommandError("invalid_input", "request body too large");
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > 1_000_000) throw new CommandError("invalid_input", "request body too large");
+    if (size > limit) throw new CommandError("invalid_input", "request body too large");
     chunks.push(chunk as Buffer);
   }
-  const text = Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
+}
+
+async function readJson(req: IncomingMessage): Promise<any> {
+  const text = (await readBody(req, 1_000_000)).toString("utf8");
   return text ? JSON.parse(text) : {};
 }

@@ -1,9 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { cronMatches, parseCron } from "./cron.js";
 import {
   CommandError,
+  type Attachment,
+  type NewAttachment,
   type Automation,
   type NewAutomation,
   type Disposition,
@@ -23,6 +26,10 @@ export interface EngineOptions {
   turnBudget?: number;
   /** Agent for the QA child started when a card moves to Testing. Default: the task's own agent. */
   qaAgent?: string;
+  /** Where attachment files are written (one directory per task). Without it, attachments are refused. */
+  attachmentsDir?: string;
+  /** Largest attachment accepted, in bytes. Default 25 MB. */
+  maxAttachmentBytes?: number;
   /** Clock, injectable for tests. */
   now?: () => Date;
 }
@@ -44,12 +51,16 @@ export class Engine {
   private readonly turnBudget: number;
   private readonly now: () => Date;
   private readonly qaAgent: string | undefined;
+  private readonly attachmentsDir: string | undefined;
+  private readonly maxAttachmentBytes: number;
   private listeners: Array<(event: TaskEvent) => void> = [];
 
   constructor(private readonly db: DatabaseSync, options: EngineOptions = {}) {
     this.turnBudget = options.turnBudget ?? 50;
     this.now = options.now ?? (() => new Date());
     this.qaAgent = options.qaAgent;
+    this.attachmentsDir = options.attachmentsDir;
+    this.maxAttachmentBytes = options.maxAttachmentBytes ?? 25 * 1024 * 1024;
   }
 
   /** Called after each committed event. Listener errors never affect the command. */
@@ -107,6 +118,36 @@ export class Engine {
       const wait = this.activeWait(taskId);
       if (wait?.kind === "human") this.wake(taskId, wait, actor, "message");
       return this.getTask(taskId);
+    });
+  }
+
+  /**
+   * Gives the task a file: a screenshot, a log, a PDF. It changes nothing about where the task is;
+   * the next brief lists its path, so the agent can open it. Attach first, then message, answer or
+   * reopen, and the agent gets both in the same turn.
+   */
+  addAttachment(taskId: number, file: NewAttachment, actor = "local"): Attachment {
+    if (!this.attachmentsDir) throw new CommandError("invalid_state", "this server keeps no attachments");
+    const name = safeName(file.name);
+    if (!file.data.length) throw new CommandError("invalid_input", "the file is empty");
+    if (file.data.length > this.maxAttachmentBytes) throw new CommandError("invalid_input", `the file is larger than ${Math.round(this.maxAttachmentBytes / 1024 / 1024)} MB`);
+    this.getTask(taskId);
+    const mime = /^[\w.+-]+\/[\w.+-]+$/.test(file.mime ?? "") ? file.mime!.toLowerCase() : "application/octet-stream";
+    const sha256 = createHash("sha256").update(file.data).digest("hex");
+    // Content-addressed per task: the same file twice is one file on disk, nothing is overwritten.
+    const dir = join(this.attachmentsDir, String(taskId), sha256.slice(0, 16));
+    const path = join(dir, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path, file.data);
+    return this.tx(() => {
+      this.getTask(taskId);
+      const res = this.db
+        .prepare("insert into attachments (task_id, name, mime, size, sha256, path, created_by, created_at) values (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(taskId, name, mime, file.data.length, sha256, path, actor, this.stamp());
+      const id = Number(res.lastInsertRowid);
+      const event = this.emit(taskId, null, actor, "attachment.added", { attachmentId: id, name, mime, size: file.data.length });
+      this.db.prepare("update attachments set event_id = ? where id = ?").run(event.id, id);
+      return this.getAttachment(id);
     });
   }
 
@@ -445,6 +486,16 @@ export class Engine {
     return (this.db.prepare(sql).all(...args) as Array<Record<string, unknown>>).map(rowToTask);
   }
 
+  getAttachment(id: number): Attachment {
+    const row = this.db.prepare("select * from attachments where id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!row) throw new CommandError("not_found", `attachment ${id} does not exist`);
+    return rowToAttachment(row);
+  }
+
+  listAttachments(taskId: number): Attachment[] {
+    return (this.db.prepare("select * from attachments where task_id = ? order by id").all(taskId) as Array<Record<string, unknown>>).map(rowToAttachment);
+  }
+
   getTurn(id: number): Turn {
     const row = this.db.prepare("select * from turns where id = ?").get(id) as Record<string, unknown> | undefined;
     if (!row) throw new CommandError("not_found", `turn ${id} does not exist`);
@@ -500,6 +551,15 @@ export class Engine {
     }
     const messages = news;
     if (messages.length) parts.push("", "## New messages from the human", ...messages.map((e) => `- ${String(e.payload.text)}`));
+    const files = this.listAttachments(task.id).filter((a) => a.eventId <= through);
+    if (files.length) {
+      parts.push(
+        "",
+        "## Attachments from the human",
+        "Files the human gave this task, often screenshots as evidence. Open the ones that matter (images too) before you work.",
+        ...files.map((a) => `- ${a.path} (${a.mime}, ${formatSize(a.size)})${a.eventId > after ? " — new" : ""}`),
+      );
+    }
     const prevTurn = this.db.prepare("select * from turns where task_id = ? and seq = ?").get(task.id, turn.seq - 1) as Record<string, unknown> | undefined;
     if (prevTurn && prevTurn.exit !== "ok") {
       parts.push("", "## The previous turn did not end cleanly", `It ${prevTurn.exit === "failed" ? "failed" : "was " + String(prevTurn.exit)}${prevTurn.diagnostic ? ": " + String(prevTurn.diagnostic) : ""}. Check the state of the work before continuing.`);
@@ -565,6 +625,8 @@ export class Engine {
       task.result ?? "(no result)",
     ];
     if (note) parts.push("", "## Note from the human", note);
+    const files = this.listAttachments(task.id);
+    if (files.length) parts.push("", `## Attachments of task ${task.id}`, ...files.map((a) => `- ${a.path} (${a.mime})`));
     parts.push(
       "",
       "## How to finish",
@@ -696,10 +758,12 @@ export class Engine {
 
   private pending: TaskEvent[] = [];
 
-  private emit(taskId: number, turnId: number | null, actor: string, kind: string, payload: Record<string, unknown>): void {
+  private emit(taskId: number, turnId: number | null, actor: string, kind: string, payload: Record<string, unknown>): TaskEvent {
     const at = this.stamp();
     const res = this.db.prepare("insert into events (task_id, turn_id, actor, kind, payload, at) values (?, ?, ?, ?, ?, ?)").run(taskId, turnId, actor, kind, JSON.stringify(payload), at);
-    this.pending.push({ id: Number(res.lastInsertRowid), taskId, turnId, actor, kind, payload, at });
+    const event = { id: Number(res.lastInsertRowid), taskId, turnId, actor, kind, payload, at };
+    this.pending.push(event);
+    return event;
   }
 
   private depth = 0;
@@ -823,6 +887,37 @@ function rowToWait(r: Record<string, unknown>): Wait {
     answer: (r.answer as string | null) ?? null,
     createdAt: r.created_at as string,
     closedAt: (r.closed_at as string | null) ?? null,
+  };
+}
+
+/** A file name that is safe as one path segment: no directories, no hidden files, no control characters. */
+function safeName(name: string): string {
+  const base = basename(String(name ?? "").replace(/\\/g, "/"))
+    .replace(/[\x00-\x1f\x7f/]/g, "")
+    .replace(/^\.+/, "")
+    .trim()
+    .slice(0, 120);
+  return base || "file";
+}
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function rowToAttachment(r: Record<string, unknown>): Attachment {
+  return {
+    id: r.id as number,
+    taskId: r.task_id as number,
+    eventId: r.event_id as number,
+    name: r.name as string,
+    mime: r.mime as string,
+    size: r.size as number,
+    sha256: r.sha256 as string,
+    path: r.path as string,
+    createdBy: r.created_by as string,
+    createdAt: r.created_at as string,
   };
 }
 

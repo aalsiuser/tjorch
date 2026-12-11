@@ -74,7 +74,7 @@ export async function serve(options: ServeOptions): Promise<Running> {
   mkdirSync(options.dataDir, { recursive: true });
   const unlock = lockDataDir(options.dataDir);
   const db = openDb(join(options.dataDir, "tjorch.db"));
-  const engine = new Engine(db, { turnBudget: options.turnBudget, qaAgent: options.qaAgent });
+  const engine = new Engine(db, { turnBudget: options.turnBudget, qaAgent: options.qaAgent, attachmentsDir: join(options.dataDir, "attachments") });
   const token = operatorToken(options.dataDir);
 
   const allowedHosts: string[] = [];

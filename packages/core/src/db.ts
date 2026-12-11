@@ -104,6 +104,23 @@ export const MIGRATIONS: string[] = [
   update tasks set stage = case when state = 'done' then 'done' else 'in_progress' end;
   create index tasks_stage on tasks(stage, state, queued_at);
   `,
+  // Attachments: files the human hands a task. The bytes live on disk, under the data directory.
+  `
+  create table attachments (
+    id integer primary key autoincrement,
+    task_id integer not null references tasks(id),
+    -- the attachment.added event, set in the same transaction
+    event_id integer references events(id),
+    name text not null,
+    mime text not null,
+    size integer not null,
+    sha256 text not null,
+    path text not null,
+    created_by text not null,
+    created_at text not null
+  );
+  create index attachments_task on attachments(task_id, id);
+  `,
 ];
 
 /** Opens (and migrates) a tjorch database. Use ":memory:" in tests. */

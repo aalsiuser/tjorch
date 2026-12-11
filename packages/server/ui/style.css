@@ -61,6 +61,27 @@ textarea { min-height: 96px; resize: vertical; }
 label { display: block; font-size: 13px; color: var(--muted); margin: 14px 0 4px; }
 form.inline { display: flex; gap: 8px; margin-top: 10px; }
 form.inline input { flex: 1; }
+form.send { margin-top: 10px; border-radius: 10px; }
+form.send .inline { display: flex; gap: 8px; align-items: flex-start; }
+form.send textarea { flex: 1; min-height: 42px; }
+form.dropping { outline: 2px dashed var(--accent); outline-offset: 4px; }
+.attach { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 6px; }
+.attach > button { font-size: 13px; padding: 4px 10px; }
+.attach-hint { color: var(--muted); font-size: 12px; }
+.attach-input { display: none; }
+.attach-list { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+.attach-list:empty { display: none; }
+.attach-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 3px 4px 3px 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 13px; }
+.attach-chip img { width: 28px; height: 28px; object-fit: cover; border-radius: 4px; }
+.attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.attach-remove { padding: 0 6px; border: 0; background: transparent; color: var(--muted); font-size: 16px; line-height: 1; }
+.attachments { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; padding: 10px; }
+.attachment { display: flex; flex-direction: column; gap: 4px; color: var(--text); font-size: 13px; min-width: 0; }
+.attachment:hover { text-decoration: none; }
+.attachment img, .attach-icon { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); }
+.attach-icon { display: flex; align-items: center; justify-content: center; color: var(--muted); font: 600 14px var(--mono); }
+.attachment:hover img, .attachment:hover .attach-icon { border-color: var(--accent); }
+.attach-meta { color: var(--muted); font-size: 12px; }
 .box { padding: 16px; }
 .needs-box { background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 10px; padding: 16px; margin: 16px 0; }
 .needs-box strong { display: block; margin-bottom: 4px; }

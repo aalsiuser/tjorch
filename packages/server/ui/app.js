@@ -40,6 +40,141 @@ async function api(method, path, body) {
   return data;
 }
 
+/** Uploads one file as an attachment of a task. The body is the file itself. */
+async function upload(taskId, file) {
+  const res = await fetch(`/api/tasks/${taskId}/attachments?name=${encodeURIComponent(file.name)}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${localStorage.getItem(TOKEN_KEY) ?? ""}`, "content-type": file.type || "application/octet-stream" },
+    body: file,
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(`${file.name}: ${data.error ?? `upload failed (${res.status})`}`);
+  return data.attachment;
+}
+const uploadAll = async (taskId, files) => {
+  for (const file of files) await upload(taskId, file);
+};
+
+// ---------------------------------------------------------------- attachments
+
+/** Files picked but not sent yet. While there are any, the background refresh leaves the page alone. */
+let pendingFiles = 0;
+const isImage = (type) => /^image\/(png|jpeg|gif|webp)$/.test(type);
+const size = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+
+/**
+ * A place to add files to whatever form it sits in: "Attach files", pasting a screenshot into
+ * `pasteTarget`, or dropping files on the form. `files()` is what to upload; `clear()` after sending.
+ */
+function attachBox(pasteTarget) {
+  let files = [];
+  const list = h("div", { class: "attach-list" });
+  const input = h("input", { type: "file", multiple: true, class: "attach-input", onchange: () => (add([...input.files]), (input.value = "")) });
+  const draw = () => {
+    list.replaceChildren(
+      ...files.map((file, i) =>
+        h(
+          "span",
+          { class: "attach-chip", title: `${file.name} (${size(file.size)})` },
+          isImage(file.type) ? h("img", { src: URL.createObjectURL(file), alt: "" }) : null,
+          h("span", { class: "attach-name" }, file.name),
+          h("button", { type: "button", class: "attach-remove", title: "Remove", onclick: () => remove(i) }, "×"),
+        ),
+      ),
+    );
+  };
+  const add = (more) => {
+    const before = files.length;
+    files = [...files, ...more];
+    pendingFiles += files.length - before;
+    draw();
+  };
+  const remove = (i) => {
+    files.splice(i, 1);
+    pendingFiles = Math.max(0, pendingFiles - 1);
+    draw();
+  };
+  const el = h(
+    "div",
+    { class: "attach" },
+    h("button", { type: "button", onclick: () => input.click() }, "Attach files"),
+    h("span", { class: "attach-hint" }, "or paste a screenshot / drop files here"),
+    input,
+    list,
+  );
+  pasteTarget?.addEventListener("paste", (e) => {
+    const pasted = [...(e.clipboardData?.files ?? [])];
+    if (!pasted.length) return;
+    e.preventDefault();
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    add(pasted.map((f, i) => (f.name && f.name !== "image.png" ? f : new File([f], `screenshot-${stamp}${pasted.length > 1 ? "-" + (i + 1) : ""}.${(f.type.split("/")[1] || "png").replace("jpeg", "jpg")}`, { type: f.type }))));
+  });
+  return {
+    el,
+    files: () => files,
+    /** Lets a whole form take dropped files. */
+    dropOn(form) {
+      form.addEventListener("dragover", (e) => {
+        if (![...(e.dataTransfer?.types ?? [])].includes("Files")) return;
+        e.preventDefault();
+        form.classList.add("dropping");
+      });
+      form.addEventListener("dragleave", () => form.classList.remove("dropping"));
+      form.addEventListener("drop", (e) => {
+        form.classList.remove("dropping");
+        if (!e.dataTransfer?.files.length) return;
+        e.preventDefault();
+        add([...e.dataTransfer.files]);
+      });
+      return form;
+    },
+    clear() {
+      pendingFiles = Math.max(0, pendingFiles - files.length);
+      files = [];
+      draw();
+    },
+  };
+}
+
+/** Image attachments need the operator token, so they are fetched once and shown from blob URLs. */
+const blobUrls = new Map();
+async function attachmentUrl(a) {
+  if (!blobUrls.has(a.id)) {
+    blobUrls.set(
+      a.id,
+      fetch(`/api/attachments/${a.id}/content`, { headers: { authorization: `Bearer ${localStorage.getItem(TOKEN_KEY) ?? ""}` } }).then(async (res) => {
+        if (!res.ok) throw new Error(`attachment ${a.id}: ${res.status}`);
+        return URL.createObjectURL(await res.blob());
+      }),
+    );
+  }
+  return blobUrls.get(a.id);
+}
+
+function attachmentsPanel(attachments) {
+  return h(
+    "div",
+    { class: "panel attachments" },
+    attachments.map((a) => {
+      const img = isImage(a.mime) ? h("img", { alt: a.name }) : h("span", { class: "attach-icon" }, (a.name.split(".").pop() || "file").slice(0, 4).toUpperCase());
+      if (isImage(a.mime)) attachmentUrl(a).then((url) => (img.src = url), () => img.replaceWith(h("span", { class: "attach-icon" }, "?")));
+      const open = async (e) => {
+        e.preventDefault();
+        const url = await attachmentUrl(a);
+        const link = h("a", { href: url, download: isImage(a.mime) ? null : a.name, target: "_blank", rel: "noopener" });
+        link.click();
+      };
+      return h(
+        "a",
+        { class: "attachment", href: "#", onclick: open, title: `${a.name}\n${a.path}` },
+        img,
+        h("span", { class: "attach-name" }, a.name),
+        h("span", { class: "attach-meta" }, `${size(a.size)} · ${ago(a.createdAt)}`),
+      );
+    }),
+  );
+}
+
 const NEEDS = { decision: "needs your decision", human: "needs you" };
 function stateLabel(task, wait) {
   if (task.state !== "waiting" || !wait) return task.state;
@@ -195,26 +330,44 @@ function taskRow(task, wait) {
 }
 
 async function taskView(id) {
-  const { task, wait, turns, children } = await api("GET", `/api/tasks/${id}`);
+  const { task, wait, turns, children, attachments } = await api("GET", `/api/tasks/${id}`);
   const act = (path, body) => async () => {
     await api("POST", `/api/tasks/${id}/${path}`, body ?? {});
     render();
   };
+  // Every text the human sends can carry files: they are uploaded first, so the same turn sees both.
   const textForm = (placeholder, label, send) => {
-    const input = h("input", { placeholder, required: true });
-    return h(
+    const input = h("textarea", { placeholder, required: true, rows: 2 });
+    const files = attachBox(input);
+    const error = h("div", { class: "error" });
+    const button = h("button", { class: "primary" }, label);
+    const form = h(
       "form",
       {
-        class: "inline",
+        class: "send",
         onsubmit: async (e) => {
           e.preventDefault();
-          await send(input.value);
-          render();
+          button.disabled = true;
+          try {
+            await uploadAll(id, files.files());
+            files.clear();
+            await send(input.value);
+            render();
+          } catch (err) {
+            error.textContent = err.message;
+            button.disabled = false;
+          }
         },
       },
-      input,
-      h("button", { class: "primary" }, label),
+      h("div", { class: "inline" }, input, button),
+      files.el,
+      error,
     );
+    // Enter sends, Shift+Enter is a new line — like the one-line field this used to be.
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) (e.preventDefault(), form.requestSubmit());
+    });
+    return files.dropOn(form);
   };
 
   let needs = null;
@@ -266,6 +419,7 @@ async function taskView(id) {
     task.state === "done" && textForm("Continue this task with new instructions", "Reopen", (instructions) => api("POST", `/api/tasks/${id}/reopen`, { instructions })),
     h("h2", null, "Goal"),
     h("div", { class: "panel box text" }, task.goal),
+    attachments.length > 0 && [h("h2", null, `Attachments · ${attachments.length}`), attachmentsPanel(attachments)],
     task.handover && [h("h2", null, "Handover"), h("div", { class: "panel box text" }, task.handover)],
     children.length > 0 && [h("h2", null, `Children · ${children.length}`), h("div", { class: "panel" }, children.map((c) => taskRow(c, null)))],
     turns.length > 0 && [h("h2", null, `Turns · ${turns.length}`), h("div", { class: "panel" }, [...turns].reverse().map((t, i) => turnBlock(t, i === 0)))],
@@ -313,25 +467,40 @@ async function newTaskView() {
   const agent = h("select", null, agents.map((a) => h("option", { value: a, selected: a === defaultAgent }, a)));
   const title = h("input", { placeholder: "Optional — defaults to the first line of the goal" });
   const start = h("input", { type: "checkbox" });
+  const files = attachBox(goal);
   const error = h("div", { class: "error" });
-  return h(
+  const button = h("button", { class: "primary" }, "Create task");
+  const form = h(
     "form",
     {
       class: "panel box",
       onsubmit: async (e) => {
         e.preventDefault();
+        button.disabled = true;
         try {
-          const { task } = await api("POST", "/api/tasks", { goal: goal.value, workspace: workspace.value, agent: agent.value, title: title.value || undefined, stage: start.checked ? "in_progress" : "backlog" });
+          // With files the task waits in Backlog until they are uploaded, so its first turn sees them.
+          const picked = files.files();
+          const { task } = await api("POST", "/api/tasks", { goal: goal.value, workspace: workspace.value, agent: agent.value, title: title.value || undefined, stage: start.checked && !picked.length ? "in_progress" : "backlog" });
           localStorage.setItem("tjorch.workspace", workspace.value);
-          location.hash = `#/task/${task.id}`;
+          try {
+            await uploadAll(task.id, picked);
+            if (start.checked && picked.length) await api("POST", `/api/tasks/${task.id}/stage`, { stage: "in_progress" });
+          } finally {
+            files.clear();
+            location.hash = `#/task/${task.id}`;
+          }
         } catch (err) {
+          alert(err.message);
           error.textContent = err.message;
+          button.disabled = false;
         }
       },
     },
     h("h1", null, "New task"),
     h("label", null, "Goal"),
     goal,
+    h("label", null, "Attachments (screenshots, logs — the agent opens them)"),
+    files.el,
     h("label", null, "Workspace (directory the agent works in)"),
     workspace,
     h("label", null, "Agent"),
@@ -340,8 +509,9 @@ async function newTaskView() {
     title,
     h("label", { class: "check" }, start, " Start now (skip Backlog)"),
     error,
-    h("div", { class: "actions" }, h("button", { class: "primary" }, "Create task"), h("a", { class: "button", href: "#/" }, "Cancel")),
+    h("div", { class: "actions" }, button, h("a", { class: "button", href: "#/" }, "Cancel")),
   );
+  return files.dropOn(form);
 }
 
 async function automationsView() {
@@ -435,7 +605,8 @@ async function render({ keepForms = false } = {}) {
   const route = location.hash.replace(/^#/, "") || "/";
   // A background refresh must not wipe what the user is typing.
   if (keepForms && app.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
-  if (keepForms && dragging) return;
+  if (keepForms && (dragging || pendingFiles > 0)) return;
+  if (!keepForms) pendingFiles = 0;
   const section = route.startsWith("/automations") ? "automations" : route === "/list" ? "list" : route === "/" ? "board" : null;
   for (const link of document.querySelectorAll("[data-nav]")) link.classList.toggle("active", link.dataset.nav === section);
   app.classList.toggle("wide", route === "/");

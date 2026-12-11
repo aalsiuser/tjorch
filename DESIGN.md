@@ -22,6 +22,7 @@ tjorch runs coding agents on tasks. One server process, one SQLite file, any age
 | Task | id, title, goal, workspace, agent, agentOptions, parentId, state, stage, qaTaskId, handover, result, createdBy, timestamps, revision |
 | Turn | id, taskId, seq, agent, startedAt, endedAt, exit (ok / failed / stopped / interrupted), disposition, diagnostic, reminder |
 | Wait | id, taskId, kind (decision / time / task / children / human), reason, wakeAt, forTask, question, options, answer — at most one open per task |
+| Attachment | id, taskId, eventId, name, mime, size, sha256, path, createdBy, createdAt — a file the human gave the task |
 | Event | increasing id, taskId, turnId, actor, kind, payload — audit log and plugin feed |
 | Receipt | actor, requestId, result — makes task creation idempotent |
 | Automation | id, title, schedule, goal, agent, workspace, enabled, lastSlot |
@@ -77,8 +78,19 @@ The agent ends its turn by running the `tjorch` CLI. Its environment carries `TJ
 | `tjorch turn done "<result>"` | finished | done |
 
 **Start hook.** The core builds the turn brief from stored state only: goal, handover, the answer to
-the last decision, human messages since the previous brief, how the previous turn ended, and the
-protocol above. A task never depends on what the agent remembers.
+the last decision, human messages since the previous brief, the task's attachments, how the
+previous turn ended, and the protocol above. A task never depends on what the agent remembers.
+
+**Attachments.** A human (CLI, UI or plugin) can give a task files at any time — screenshots as
+visual evidence, logs, PDFs. The bytes go to `attachments/<task>/<sha256 prefix>/<name>` in the data
+directory; the row and an `attachment.added` event are written in one transaction. Attaching
+changes nothing about the task's state: clients upload first, then send the message, answer,
+reopen or move it belongs to, so one turn sees both. A new task with files is created in Backlog
+and moved to In progress after the upload, so its first turn sees them. Every brief lists the
+absolute path of every attachment (the agent remembers nothing) and marks the ones added since the
+last delivered brief `— new`; the agent opens them with its own tools, so any CLI that can read a
+file can look at a screenshot. A QA child gets the paths of the tested task's attachments in its
+goal. Agents cannot attach: their turn token only ends their turn and creates children.
 
 **Stop hook.** When the agent's process group is gone, the core decides once:
 
@@ -134,6 +146,11 @@ across restarts; minutes the server was down are skipped. The task then runs lik
 - Web UI (static files, no build step) — a board with the five stages and drag and drop (top-level
   tasks only; anything that needs the human, children included, is listed above it), a plain list,
   task detail with stage buttons, turn log, answer, message, stop, resume, new task, automations.
+  Every text the human sends (new task, message, answer, reopen) can carry files: picked, pasted
+  from the clipboard, or dropped. Attachments show as a gallery on the task page. Downloads need the
+  operator token (the UI fetches them into blob URLs); only images, plain text and PDF are served
+  inline, everything else as a sandboxed download, so an uploaded HTML file never runs on the UI's
+  origin. One upload is at most 25 MB.
 - **No login system.** The server binds to `127.0.0.1` and checks the `Host` header. Every request
   needs the operator token, a random secret created in the data directory (`operator-token`, mode
   600) that the CLI reads by itself. Operators who expose tjorch put their own authentication in
@@ -148,8 +165,8 @@ under `plugins` in `config.toml`. It depends on `@tjorch/plugin-api` only.
 
 - `api.onEvent(handler)` — every committed event, in order, from the plugin's own durable cursor;
   at-least-once, so a failed handler sees the event again.
-- `api.tasks` — the same commands the CLI uses (`create`, `message`, `answer`, `resume`, `stop`,
-  `reopen`, `move`, `get`, `list`, `wait`), acting as `plugin:<name>`.
+- `api.tasks` — the same commands the CLI uses (`create`, `message`, `attach`, `answer`, `resume`,
+  `stop`, `reopen`, `move`, `get`, `list`, `wait`), acting as `plugin:<name>`.
 - `api.config` — the plugin's `[plugin.<name>]` table. `api.log`.
 
 That covers notifications, chat bridges, exporters and producers of tasks (webhooks, forge events).

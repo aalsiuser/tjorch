@@ -43,6 +43,19 @@ tjorch task answer 1 "Use the existing serializer"
 tjorch task message 1 "Also update the README"
 ```
 
+Show the agent what you mean. Screenshots, logs and PDFs go with any task or message; every turn's
+brief lists their paths and marks the new ones, and the agent opens them itself:
+
+```sh
+tjorch task new "The header overlaps the logo on mobile" --attach header.png --start
+tjorch task message 1 "Still off by a few pixels" --attach after.png
+tjorch task attach 1 console.log trace.txt
+tjorch task move 1 in_progress --note "The footer too" --attach footer.png
+```
+
+In the web UI, every text box has **Attach files**; you can also paste a screenshot straight into
+it or drop files on the form.
+
 ## The board
 
 Every task is a card in one of five columns: **Backlog**, **In progress**, **Review**, **Testing**,
@@ -146,8 +159,8 @@ own authentication in front (reverse proxy, VPN, SSH tunnel).
 
 ## Data
 
-Everything lives in `~/.tjorch` (or `$TJORCH_HOME`): `tjorch.db`, `config.toml`, `operator-token`
-and `turns/<id>.log`. Back up the directory while the server is stopped.
+Everything lives in `~/.tjorch` (or `$TJORCH_HOME`): `tjorch.db`, `config.toml`, `operator-token`,
+`turns/<id>.log` and `attachments/<task id>/…`. Back up the directory while the server is stopped.
 
 ## Development
 

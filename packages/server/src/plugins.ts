@@ -49,6 +49,7 @@ export async function loadPlugins(options: {
         list: (filter) => engine.listTasks(filter),
         wait: (id) => engine.activeWait(id),
         message: (id, text) => engine.message(id, text, actor),
+        attach: (id, file) => engine.addAttachment(id, file, actor),
         answer: (id, waitId, answer) => engine.answer(id, waitId, answer, actor),
         resume: (id) => engine.resume(id, actor),
         stop: (id) => engine.stop(id, actor),
