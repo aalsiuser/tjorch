@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -485,5 +485,78 @@ describe("board migration", () => {
     raw.close();
     const engine = new Engine(openDb(path));
     expect(engine.listTasks().sort((x, y) => x.id - y.id).map((t) => t.stage)).toEqual(["done", "in_progress", "in_progress"]);
+  });
+});
+
+describe("attachments", () => {
+  function withFiles(options: { maxAttachmentBytes?: number } = {}) {
+    const root = mkdtempSync(join(tmpdir(), "tjorch-attach-"));
+    mkdirSync(join(root, "ws"));
+    const engine = new Engine(openDb(":memory:"), { attachmentsDir: join(root, "attachments"), ...options });
+    const task = engine.createTask({ goal: "fix the layout", agent: "fake", workspace: join(root, "ws"), stage: "in_progress" });
+    return { engine, task, root };
+  }
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+
+  it("stores the file on disk and lists its path in the next brief, marked new once", () => {
+    const { engine, task } = withFiles();
+    const a = engine.addAttachment(task.id, { name: "broken.png", mime: "image/png", data: png });
+    expect(readFileSync(a.path)).toEqual(Buffer.from(png));
+    expect(a).toMatchObject({ taskId: task.id, name: "broken.png", mime: "image/png", size: png.length, createdBy: "local" });
+    expect(engine.events({ taskId: task.id }).at(-1)).toMatchObject({ kind: "attachment.added", payload: { attachmentId: a.id, name: "broken.png" } });
+    expect(engine.getTask(task.id).state).toBe("queued"); // attaching alone changes nothing
+
+    const first = engine.claimNext()!;
+    const brief = engine.buildBrief(first.turn.id);
+    expect(brief).toContain("## Attachments from the human");
+    expect(brief).toContain(`- ${a.path} (image/png, 7 B) — new`);
+    engine.setDisposition(first.turn.id, first.token, { kind: "next", handover: "looked" });
+    engine.endTurn(first.turn.id, { exit: "ok" });
+
+    // Still listed on later turns (the agent remembers nothing), but no longer new.
+    const second = engine.claimNext()!;
+    expect(engine.buildBrief(second.turn.id)).toContain(`- ${a.path} (image/png, 7 B)\n`);
+    expect(engine.buildBrief(second.turn.id)).not.toContain("— new");
+  });
+
+  it("delivers a file sent with a message in the same turn as the message", () => {
+    const { engine, task } = withFiles();
+    const first = engine.claimNext()!;
+    engine.setDisposition(first.turn.id, first.token, { kind: "handback", reason: "show me" });
+    engine.endTurn(first.turn.id, { exit: "ok" });
+    const a = engine.addAttachment(task.id, { name: "evidence.jpg", mime: "image/jpeg", data: png });
+    engine.message(task.id, "see the screenshot");
+    const second = engine.claimNext()!;
+    const brief = engine.buildBrief(second.turn.id);
+    expect(brief).toContain("- see the screenshot");
+    expect(brief).toContain(`${a.path} (image/jpeg, 7 B) — new`);
+  });
+
+  it("keeps names to one safe path segment and refuses empty, oversized or missing targets", () => {
+    const { engine, task, root } = withFiles({ maxAttachmentBytes: 10 });
+    const a = engine.addAttachment(task.id, { name: "../../etc/.passwd", mime: "text/html; charset=x", data: png });
+    expect(a.name).toBe("passwd");
+    expect(a.mime).toBe("application/octet-stream");
+    expect(a.path.startsWith(join(root, "attachments", String(task.id)) + "/")).toBe(true);
+    expect(engine.addAttachment(task.id, { name: "", data: png }).name).toBe("file");
+    expect(() => engine.addAttachment(task.id, { name: "x", data: new Uint8Array() })).toThrow(/empty/);
+    expect(() => engine.addAttachment(task.id, { name: "x", data: new Uint8Array(11) })).toThrow(/larger/);
+    expect(() => engine.addAttachment(999, { name: "x", data: png })).toThrow(CommandError);
+    expect(engine.listAttachments(task.id)).toHaveLength(2);
+  });
+
+  it("refuses attachments when the engine has nowhere to keep them", () => {
+    const { engine, create } = setup();
+    expect(() => engine.addAttachment(create().id, { name: "x.png", data: png })).toThrow(/no attachments/);
+  });
+
+  it("hands the attachments of a task to its QA agent", () => {
+    const { engine, task } = withFiles();
+    const a = engine.addAttachment(task.id, { name: "expected.png", mime: "image/png", data: png });
+    const claim = engine.claimNext()!;
+    engine.setDisposition(claim.turn.id, claim.token, { kind: "done", result: "fixed" });
+    engine.endTurn(claim.turn.id, { exit: "ok" });
+    const qa = engine.getTask(engine.move(task.id, "testing").qaTaskId!);
+    expect(qa.goal).toContain(`## Attachments of task ${task.id}\n- ${a.path} (image/png)`);
   });
 });

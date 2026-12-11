@@ -30,6 +30,12 @@ case "$brief" in
     tjorch task new "CHILD two"
     tjorch turn wait "children work" --for-children ;;
   *"CRASH"*) tjorch turn done "said done, then crashed"; exit 7 ;;
+  *"LOOK"*"see the new one"*)
+    file=$(echo "$brief" | grep "(text/plain" | grep -- "— new" | head -1 | cut -d" " -f2)
+    tjorch turn done "second look: $(cat "$file")" ;;
+  *"LOOK"*)
+    file=$(echo "$brief" | grep "(text/plain" | head -1 | cut -d" " -f2)
+    tjorch turn handback "saw: $(cat "$file")" ;;
   *) tjorch turn done "did: $TJORCH_TASK" ;;
 esac
 `;
@@ -86,7 +92,7 @@ afterEach(async () => {
   await server?.close();
 });
 
-const tjorch = async (...args: string[]) => (await run(join(binDir, "tjorch"), args, { cwd: workspace, env: { ...process.env, TJORCH_HOME: home, TJORCH_URL: "", TJORCH_TASK: "" } })).stdout;
+const tjorch = async (...args: string[]) => (await run(join(binDir, "tjorch"), args, { cwd: workspace, env: { ...process.env, TJORCH_HOME: home, TJORCH_URL: "", TJORCH_TASK: "", TJORCH_TURN: "", TJORCH_TOKEN: "" } })).stdout;
 async function until(check: () => boolean, what: string) {
   for (let i = 0; i < 400; i++) {
     if (check()) return;
@@ -191,6 +197,45 @@ describe("tjorch end to end", () => {
     expect(server.engine.listTurns(1)[0]!.stopRequested).toBe(false);
     const res = await fetch(server.url + "/api/turn/tasks", { method: "POST", body: JSON.stringify({ turn: 1, token: "guess", task: { goal: "x" } }) });
     expect(res.status).toBe(403);
+  });
+
+  it("hands files from the human to the agent: with a new task and with a later message", async () => {
+    await start();
+    writeFileSync(join(workspace, "first.txt"), "the button is red");
+    writeFileSync(join(workspace, "second.txt"), "now it is blue");
+    expect(await tjorch("task", "new", "LOOK at the evidence", "--agent", "fake", "--start", "--attach", "first.txt")).toContain("task 1 created in in_progress: LOOK at the evidence (1 attachment)");
+    await until(() => state(1) === "waiting", "handed back after looking");
+    expect(server.engine.activeWait(1)!.reason).toBe("saw: the button is red");
+    expect(await tjorch("task", "message", "1", "see the new one", "--attach", "second.txt")).toContain("message recorded with 1 attachment");
+    await until(() => state(1) === "done", "done after the second look");
+    expect(server.engine.getTask(1).result).toBe("second look: now it is blue");
+    expect(await tjorch("task", "show", "1")).toMatch(/attachments:\n\s+1\s+first\.txt\s+text\/plain\s+\/.*first\.txt\n\s+2\s+second\.txt/);
+    await expect(tjorch("task", "message", "1", "x", "--attach", "missing.png")).rejects.toThrow(/cannot read file "missing.png"/);
+  });
+
+  it("serves attachments only to the operator, and never as a page on the UI's origin", async () => {
+    await start();
+    await tjorch("task", "new", "keep files", "--agent", "fake");
+    writeFileSync(join(workspace, "shot.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(workspace, "evil.html"), "<script>alert(1)</script>");
+    expect(await tjorch("task", "attach", "1", "shot.png", "evil.html")).toMatch(/attached shot\.png \(image\/png\) as attachment 1\nattached evil\.html \(application\/octet-stream\) as attachment 2/);
+    const auth = { authorization: `Bearer ${server.operatorToken}` };
+    expect((await fetch(server.url + "/api/attachments/1/content")).status).toBe(401);
+    const img = await fetch(server.url + "/api/attachments/1/content", { headers: auth });
+    expect(img.headers.get("content-type")).toBe("image/png");
+    expect(img.headers.get("content-disposition")).toMatch(/^inline/);
+    expect(Buffer.from(await img.arrayBuffer())).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    // Even a file uploaded as text/html comes back as a download in a sandbox.
+    const up = await fetch(server.url + "/api/tasks/1/attachments?name=page.html", { method: "POST", headers: { ...auth, "content-type": "text/html" }, body: "<script>alert(1)</script>" });
+    const { attachment } = (await up.json()) as { attachment: { id: number } };
+    const page = await fetch(server.url + `/api/attachments/${attachment.id}/content`, { headers: auth });
+    expect(page.headers.get("content-type")).toBe("application/octet-stream");
+    expect(page.headers.get("content-disposition")).toMatch(/^attachment/);
+    expect(page.headers.get("content-security-policy")).toContain("sandbox");
+    const big = await fetch(server.url + "/api/tasks/1/attachments?name=big.bin", { method: "POST", headers: auth, body: new Uint8Array(26 * 1024 * 1024) });
+    expect(big.status).toBe(400);
+    const agentTry = await fetch(server.url + "/api/tasks/1/attachments?name=x.png", { method: "POST", body: "x" });
+    expect(agentTry.status).toBe(401);
   });
 
   it("allows only one server per data directory", async () => {

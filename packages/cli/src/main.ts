@@ -1,9 +1,9 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import type { Automation, Disposition, Task, TaskStage, Turn, Wait } from "@tjorch/core";
+import type { Attachment, Automation, Disposition, Task, TaskStage, Turn, Wait } from "@tjorch/core";
 import { operatorToken, serve } from "@tjorch/server";
-import { api, ApiError, serverUrl } from "./client.js";
+import { api, ApiError, attachFile, checkFiles, serverUrl } from "./client.js";
 import { dataDir, loadConfig } from "./config.js";
 import { legacyCommand } from "./legacy.js";
 
@@ -12,18 +12,23 @@ const HELP = `tjorch — run coding agents on tasks
   tjorch serve                                   start the server (API, dispatcher, web UI)
   tjorch open                                    print the link to the web UI
 
-  tjorch task new "<goal>" [--agent <name>] [--workspace <dir>] [--title <text>] [--parent <id>] [--start]
+  tjorch task new "<goal>" [--agent <name>] [--workspace <dir>] [--title <text>] [--parent <id>] [--start] [--attach <file>]…
                                                  new tasks wait in Backlog; --start puts them straight in In progress
   tjorch task list [--state queued|running|waiting|done] [--stage backlog|in_progress|review|testing|done]
-  tjorch task move <id> <stage> [--note "<text>"]  move the card: backlog, in_progress, review, testing, done.
+  tjorch task move <id> <stage> [--note "<text>"] [--attach <file>]…
+                                                 move the card: backlog, in_progress, review, testing, done.
                                                  testing starts a QA task; a finished task back to in_progress needs --note
   tjorch task show <id>
   tjorch task log <id> [--turn <seq>]            output of the latest (or given) turn
-  tjorch task message <id> "<text>"              tell the agent something; resumes a task waiting for you
-  tjorch task answer <id> "<answer>"             answer the open decision
+  tjorch task message <id> "<text>" [--attach <file>]…
+                                                 tell the agent something; resumes a task waiting for you
+  tjorch task answer <id> "<answer>" [--attach <file>]…
+                                                 answer the open decision
+  tjorch task attach <id> <file>…                give the task files (screenshots, logs); its next turn sees them
   tjorch task resume <id>                        put a waiting task back in the queue
   tjorch task stop <id>                          stop the running turn
-  tjorch task reopen <id> "<instructions>"       continue a finished task
+  tjorch task reopen <id> "<instructions>" [--attach <file>]…
+                                                 continue a finished task
 
   tjorch automation new "<goal>" --schedule "<cron>" [--agent <name>] [--workspace <dir>] [--title <text>]
   tjorch automation list
@@ -110,11 +115,19 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
       turn: { type: "string" },
       start: { type: "boolean" },
       note: { type: "string" },
+      attach: { type: "string", multiple: true },
     },
   });
+  const files = values.attach ?? [];
+  checkFiles(files);
+  /** Attachments go up before the message, answer or reopen they belong to, so one turn sees both. */
+  const attachAll = async (taskId: number) => {
+    for (const file of files) await attachFile(taskId, file);
+  };
   const [first, second] = positionals;
   const out = (text: string) => process.stdout.write(text + "\n");
   const turn = inTurn();
+  if (turn && files.length) throw new ApiError("attachments are for the human; inside a turn, mention the file path in your handover or result");
   if (turn && command !== "new") throw new ApiError(`inside a turn you can create child tasks (tjorch task new) and end the turn (tjorch turn …); "task ${command}" is for the human`);
   switch (command) {
     case "new": {
@@ -130,10 +143,13 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
         workspace: resolve(values.workspace ?? process.cwd()),
         title: values.title,
         parentId: values.parent ? needId(values.parent) : undefined,
-        stage: values.start ? "in_progress" : "backlog",
+        // With files the task waits in Backlog until they are uploaded, so its first turn sees them.
+        stage: values.start && !files.length ? "in_progress" : "backlog",
       };
-      const { task } = await api<{ task: Task }>("POST", "/api/tasks", body);
-      out(`task ${task.id} created in ${task.stage}: ${task.title}`);
+      let { task } = await api<{ task: Task }>("POST", "/api/tasks", body);
+      await attachAll(task.id);
+      if (values.start && files.length) ({ task } = await api<{ task: Task }>("POST", `/api/tasks/${task.id}/stage`, { stage: "in_progress" }));
+      out(`task ${task.id} created in ${task.stage}: ${task.title}${files.length ? ` (${files.length} attachment${files.length === 1 ? "" : "s"})` : ""}`);
       return 0;
     }
     case "list": {
@@ -146,7 +162,7 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
       return 0;
     }
     case "show": {
-      const { task, wait, turns, children } = await api<{ task: Task; wait: Wait | null; turns: Turn[]; children: Task[] }>("GET", `/api/tasks/${needId(first)}`);
+      const { task, wait, turns, children, attachments } = await api<{ task: Task; wait: Wait | null; turns: Turn[]; children: Task[]; attachments: Attachment[] }>("GET", `/api/tasks/${needId(first)}`);
       out(`task ${task.id}: ${task.title}`);
       out(`stage:     ${task.stage}${task.qaTaskId ? `   QA: task ${task.qaTaskId}` : ""}`);
       out(`state:     ${describeState(task, wait)}`);
@@ -156,6 +172,7 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
       if (task.handover) out(`handover:  ${task.handover}`);
       if (task.result) out(`result:    ${task.result}`);
       out(`\ngoal:\n${task.goal}`);
+      if (attachments.length) out(`\nattachments:\n${attachments.map((a) => `  ${a.id}  ${a.name}  ${a.mime}  ${a.path}`).join("\n")}`);
       if (children.length) out(`\nchildren:\n${children.map((c) => `  ${c.id}  ${c.stage}  ${c.state}  ${c.title}`).join("\n")}`);
       if (turns.length) out(`\nturns:\n${turns.map((t) => `  ${t.seq}  ${t.exit ?? "running"}${t.disposition ? " → " + t.disposition.kind : ""}${t.diagnostic ? "  (" + t.diagnostic + ")" : ""}`).join("\n")}`);
       return 0;
@@ -167,15 +184,32 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
       process.stdout.write(await api<string>("GET", `/api/turns/${turn.id}/log`, undefined, true));
       return 0;
     }
-    case "message":
-      await api("POST", `/api/tasks/${needId(first)}/message`, { text: needText(second, "a message") });
-      out("message recorded");
+    case "message": {
+      const id = needId(first);
+      const text = needText(second, "a message");
+      await attachAll(id);
+      await api("POST", `/api/tasks/${id}/message`, { text });
+      out(`message recorded${files.length ? ` with ${files.length} attachment${files.length === 1 ? "" : "s"}` : ""}`);
       return 0;
+    }
+    case "attach": {
+      const id = needId(first);
+      const paths = [...positionals.slice(1), ...files];
+      if (!paths.length) throw new ApiError("expected one or more files");
+      checkFiles(paths);
+      for (const path of paths) {
+        const { attachment } = await attachFile<{ attachment: Attachment }>(id, path);
+        out(`attached ${attachment.name} (${attachment.mime}) as attachment ${attachment.id}`);
+      }
+      return 0;
+    }
     case "answer": {
       const id = needId(first);
       const { wait } = await api<{ wait: Wait | null }>("GET", `/api/tasks/${id}`);
       if (wait?.kind !== "decision") throw new ApiError("this task has no open decision");
-      await api("POST", `/api/tasks/${id}/answer`, { waitId: wait.id, answer: needText(second, "an answer") });
+      const answer = needText(second, "an answer");
+      await attachAll(id);
+      await api("POST", `/api/tasks/${id}/answer`, { waitId: wait.id, answer });
       out("answer recorded");
       return 0;
     }
@@ -185,14 +219,21 @@ async function taskCommand(command: string, args: string[]): Promise<number> {
       out(command === "stop" ? "stop requested" : "task queued");
       return 0;
     case "move": {
-      const { task } = await api<{ task: Task }>("POST", `/api/tasks/${needId(first)}/stage`, { stage: needText(second, "a stage (backlog, in_progress, review, testing, done)") as TaskStage, note: values.note });
+      const id = needId(first);
+      const stage = needText(second, "a stage (backlog, in_progress, review, testing, done)") as TaskStage;
+      await attachAll(id);
+      const { task } = await api<{ task: Task }>("POST", `/api/tasks/${id}/stage`, { stage, note: values.note });
       out(`task ${task.id} is in ${task.stage}${task.stage === "testing" && task.qaTaskId ? `; QA task ${task.qaTaskId} started` : ""}`);
       return 0;
     }
-    case "reopen":
-      await api("POST", `/api/tasks/${needId(first)}/reopen`, { instructions: needText(second, "instructions") });
+    case "reopen": {
+      const id = needId(first);
+      const instructions = needText(second, "instructions");
+      await attachAll(id);
+      await api("POST", `/api/tasks/${id}/reopen`, { instructions });
       out("task reopened");
       return 0;
+    }
     default:
       process.stderr.write(`tjorch: unknown command "task ${command}"\n`);
       return 2;

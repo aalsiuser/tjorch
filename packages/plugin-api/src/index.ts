@@ -37,6 +37,8 @@ export interface TaskCommands {
   /** The open wait of a task: why it is waiting, and the question if it needs a decision. */
   wait(id: number): PluginWait | null;
   message(id: number, text: string): PluginTask;
+  /** Gives the task a file (e.g. a screenshot from a chat). The next brief lists its path. Attach before `message`. */
+  attach(id: number, file: { name: string; mime?: string; data: Uint8Array }): PluginAttachment;
   answer(id: number, waitId: number, answer: string): PluginTask;
   resume(id: number): PluginTask;
   stop(id: number): PluginTask;
@@ -64,6 +66,18 @@ export interface PluginTask {
   updatedAt: string;
 }
 
+export interface PluginAttachment {
+  id: number;
+  taskId: number;
+  name: string;
+  mime: string;
+  size: number;
+  /** Where the file is on the server's disk. */
+  path: string;
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface PluginWait {
   id: number;
   kind: "decision" | "time" | "task" | "children" | "human";
@@ -75,7 +89,8 @@ export interface PluginWait {
 /**
  * Event kinds in version 1: task.created, task.waiting, task.woken, task.done, task.reopened,
  * turn.started, turn.disposition, turn.stop_requested, turn.ended, message, decision.answered,
- * task.moved (payload: from, to, note), task.qa_started (payload: qaTaskId).
+ * task.moved (payload: from, to, note), task.qa_started (payload: qaTaskId),
+ * attachment.added (payload: attachmentId, name, mime, size).
  * New kinds may be added in a minor release; ignore the ones you do not know.
  */
 export interface PluginEvent {
