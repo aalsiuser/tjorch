@@ -810,7 +810,9 @@ End every turn with exactly one of these commands, as the last thing you do. The
 - \`tjorch turn ask "<question>" [--option "<a>" --option "<b>"]\` — you need a decision from the human
 - \`tjorch turn wait --until <ISO time> "<reason>"\` | \`--for-task <id> "<reason>"\` | \`--for-children "<reason>"\` — park until then
 - \`tjorch turn handback "<reason>"\` — you cannot continue; the human decides
-- \`tjorch turn done "<result>"\` — the goal is reached`;
+- \`tjorch turn done "<result>"\` — the goal is reached
+
+The human reads these texts on the board, rendered as Markdown. Make a question easy to scan: one short line saying what you need, a blank line, then each choice on its own \`- \` line, with real newlines inside the quoted argument. Keep any --option labels short.`;
 
 function validateDisposition(d: Disposition): void {
   const need = (text: string, what: string) => {

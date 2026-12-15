@@ -55,6 +55,122 @@ const uploadAll = async (taskId, files) => {
   for (const file of files) await upload(taskId, file);
 };
 
+// ---------------------------------------------------------------- markdown
+
+/**
+ * Agents write Markdown (questions, results, turn output). This renders the common subset —
+ * headings, lists, quotes, code, bold/italic, links — by building DOM nodes, never innerHTML,
+ * so agent text can't inject markup.
+ */
+function md(text) {
+  const root = h("div", { class: "md" });
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  let i = 0;
+  const isBlank = (l) => /^\s*$/.test(l);
+  const listItem = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+  const startsBlock = (l) => /^\s*(```|~~~|#{1,6}\s|>|([-*_])\s*\2\s*\2[\s\-*_]*$)/.test(l) || listItem.test(l);
+  while (i < lines.length) {
+    const line = lines[i];
+    if (isBlank(line)) { i++; continue; }
+    const fence = /^\s*(```|~~~)\s*(\S*)/.exec(line);
+    if (fence) {
+      const body = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) body.push(lines[i]);
+      i++;
+      root.append(h("pre", { class: "code" }, h("code", null, body.join("\n"))));
+      continue;
+    }
+    const heading = /^\s*(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (heading) {
+      root.append(h(`h${Math.min(6, heading[1].length + 2)}`, null, inline(heading[2])));
+      i++;
+      continue;
+    }
+    if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) { root.append(h("hr")); i++; continue; }
+    if (/^\s*>/.test(line)) {
+      const body = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) body.push(lines[i].replace(/^\s*>\s?/, ""));
+      root.append(h("blockquote", null, [...md(body.join("\n")).childNodes]));
+      continue;
+    }
+    if (listItem.test(line)) {
+      const items = [];
+      for (; i < lines.length; i++) {
+        const m = listItem.exec(lines[i]);
+        if (m) { items.push({ indent: m[1].replace(/\t/g, "  ").length, ordered: /\d/.test(m[2]), start: parseInt(m[2], 10), text: m[3] }); continue; }
+        // A wrapped line continues the previous item; a blank line followed by another item keeps the list going.
+        if (!isBlank(lines[i]) && !startsBlock(lines[i]) && /^\s+/.test(lines[i])) { items[items.length - 1].text += "\n" + lines[i].trim(); continue; }
+        if (isBlank(lines[i]) && i + 1 < lines.length && listItem.test(lines[i + 1])) continue;
+        break;
+      }
+      root.append(buildList(items, 0).el);
+      continue;
+    }
+    const para = [];
+    for (; i < lines.length && !isBlank(lines[i]) && !(para.length && startsBlock(lines[i])); i++) para.push(lines[i]);
+    root.append(h("p", null, para.flatMap((l, k) => (k ? [h("br"), ...inline(l.trim())] : inline(l.trim())))));
+  }
+  return root;
+}
+
+/** Turns a flat run of list items into nested <ul>/<ol> by indentation. */
+function buildList(items, from) {
+  const first = items[from];
+  const el = h(first.ordered ? "ol" : "ul", { start: first.ordered && first.start !== 1 ? first.start : null });
+  let i = from;
+  while (i < items.length && items[i].indent >= first.indent) {
+    if (items[i].indent > first.indent) {
+      const nested = buildList(items, i);
+      (el.lastChild ?? el.appendChild(h("li"))).append(nested.el);
+      i = nested.next;
+      continue;
+    }
+    el.append(h("li", null, items[i].text.split("\n").flatMap((l, k) => (k ? [h("br"), ...inline(l)] : inline(l)))));
+    i++;
+  }
+  return { el, next: i };
+}
+
+/** Inline Markdown: `code`, **bold**, *italic*, [text](url) and bare http(s) links. */
+function inline(text) {
+  const out = [];
+  const re = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*([^*]+?)\*\*|__([^_]+?)__|(?<![\w*])\*(?!\s)([^*]+?)\*(?!\w)|(?<!\w)_(?!\s)([^_]+?)_(?!\w)|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m[1]) out.push(h("code", null, m[2]));
+    else if (m[3] ?? m[4]) out.push(h("strong", null, inline(m[3] ?? m[4])));
+    else if (m[5] ?? m[6]) out.push(h("em", null, inline(m[5] ?? m[6])));
+    else if (m[7]) out.push(safeHref(m[8]) ? h("a", { href: m[8], target: "_blank", rel: "noopener" }, inline(m[7])) : m[0]);
+    else if (m[9]) out.push(h("a", { href: m[9], target: "_blank", rel: "noopener" }, m[9]));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+const safeHref = (url) => /^(https?:\/\/|#|\/)/.test(url);
+
+/**
+ * Older agents pass a question as one shell argument, so "(A) … (B) … (C) …" arrives on one line.
+ * When a single-line text holds two or more such markers in order, put each choice on its own line.
+ */
+function outline(text) {
+  const t = String(text ?? "");
+  if (t.includes("\n")) return t;
+  const marks = [...t.matchAll(/(?:^|\s)\(([A-Za-z]|\d{1,2})\)\s/g)];
+  const seq = [];
+  for (const m of marks) {
+    const want = seq.length === 0 ? null : seq[seq.length - 1].key;
+    const key = m[1];
+    const next = want === null ? /^(a|A|1)$/.test(key) : /\d/.test(key) ? Number(key) === Number(want) + 1 : key.charCodeAt(0) === want.charCodeAt(0) + 1;
+    if (next) seq.push({ key, at: m.index + (m[0].startsWith("(") ? 0 : 1) });
+  }
+  if (seq.length < 2) return t;
+  const parts = [t.slice(0, seq[0].at).trim()];
+  seq.forEach((s, i) => parts.push(`- **(${s.key})** ${t.slice(s.at + s.key.length + 2, seq[i + 1]?.at ?? t.length).trim()}`));
+  return parts.filter(Boolean).join("\n\n").replace(/\n\n- /g, "\n- ").replace(/^- /, "- ");
+}
+
 // ---------------------------------------------------------------- attachments
 
 /** Files picked but not sent yet. While there are any, the background refresh leaves the page alone. */
@@ -138,13 +254,17 @@ function attachBox(pasteTarget) {
 
 /** Image attachments need the operator token, so they are fetched once and shown from blob URLs. */
 const blobUrls = new Map();
+/** Blob URLs already fetched, so a redraw can set `src` synchronously and look identical. */
+const readyUrls = new Map();
 async function attachmentUrl(a) {
   if (!blobUrls.has(a.id)) {
     blobUrls.set(
       a.id,
       fetch(`/api/attachments/${a.id}/content`, { headers: { authorization: `Bearer ${localStorage.getItem(TOKEN_KEY) ?? ""}` } }).then(async (res) => {
         if (!res.ok) throw new Error(`attachment ${a.id}: ${res.status}`);
-        return URL.createObjectURL(await res.blob());
+        const url = URL.createObjectURL(await res.blob());
+        readyUrls.set(a.id, url);
+        return url;
       }),
     );
   }
@@ -156,8 +276,8 @@ function attachmentsPanel(attachments) {
     "div",
     { class: "panel attachments" },
     attachments.map((a) => {
-      const img = isImage(a.mime) ? h("img", { alt: a.name }) : h("span", { class: "attach-icon" }, (a.name.split(".").pop() || "file").slice(0, 4).toUpperCase());
-      if (isImage(a.mime)) attachmentUrl(a).then((url) => (img.src = url), () => img.replaceWith(h("span", { class: "attach-icon" }, "?")));
+      const img = isImage(a.mime) ? h("img", { alt: a.name, src: readyUrls.get(a.id) }) : h("span", { class: "attach-icon" }, (a.name.split(".").pop() || "file").slice(0, 4).toUpperCase());
+      if (isImage(a.mime) && !readyUrls.has(a.id)) attachmentUrl(a).then((url) => (img.src = url), () => img.replaceWith(h("span", { class: "attach-icon" }, "?")));
       const open = async (e) => {
         e.preventDefault();
         const url = await attachmentUrl(a);
@@ -258,17 +378,81 @@ async function boardView() {
         },
       },
       h("h2", null, `${name} · ${list.length}`),
-      shown.map((t) => card(t, byId)),
+      h("div", { class: "column-cards" }, shown.map((t) => card(t, byId))),
       !shown.length && h("div", { class: "column-empty" }, stage === "backlog" ? "New tasks wait here until you drag them to In progress." : "—"),
     );
     return col;
   };
+  const layout = boardLayout();
+  const layoutButton = (value, label, title) =>
+    h(
+      "button",
+      {
+        type: "button",
+        class: `layout-option${layout === value ? " active" : ""}`,
+        title,
+        "aria-pressed": String(layout === value),
+        onclick: () => {
+          localStorage.setItem(LAYOUT_KEY, value);
+          render();
+        },
+      },
+      label,
+    );
   return h(
     "div",
     null,
     needs.length > 0 && [h("h2", null, `Needs you · ${needs.length}`), h("div", { class: "panel" }, needs.map((t) => taskRow(t, t.wait)))],
-    h("div", { class: "board" }, STAGES.map(column)),
+    h(
+      "div",
+      { class: "board-bar" },
+      h("span", { class: "board-bar-label" }, "Layout"),
+      h("div", { class: "layout-toggle", role: "group" }, layoutButton("columns", "Horizontal", "Stages side by side as columns"), layoutButton("rows", "Vertical", "Stages stacked as rows")),
+    ),
+    h("div", { class: `board ${layout}` }, STAGES.map(column)),
   );
+}
+
+// The board's layout is a per-browser preference: "columns" lays stages out left to right,
+// "rows" stacks them top to bottom with the cards wrapping inside each stage.
+const LAYOUT_KEY = "tjorch.boardLayout";
+function boardLayout() {
+  return localStorage.getItem(LAYOUT_KEY) === "rows" ? "rows" : "columns";
+}
+
+// Sidebar: the open top-level tasks, the ones needing a human first, so any page is one click from them.
+async function sideTasks(route) {
+  const { tasks } = await api("GET", "/api/tasks");
+  const rank = (t) => (t.state === "waiting" && t.wait && t.wait.kind in NEEDS ? 0 : t.state === "running" ? 1 : 2);
+  const open = tasks.filter((t) => t.parentId === null && t.state !== "done").sort((a, b) => rank(a) - rank(b) || b.id - a.id);
+  const current = /^\/task\/(\d+)$/.exec(route)?.[1];
+  return h(
+    "div",
+    null,
+    h("h2", null, `Open tasks · ${open.length}`),
+    open.length === 0 && h("div", { class: "side-empty" }, "Nothing open."),
+    open.slice(0, 40).map((t) =>
+      h(
+        "a",
+        { class: `side-task${String(t.id) === current ? " active" : ""}`, href: `#/task/${t.id}`, title: `${t.title} — ${stateLabel(t, t.wait)}` },
+        h("span", { class: `dot ${rank(t) === 0 ? "needs" : t.state}` }),
+        h("span", { class: "id" }, `#${t.id}`),
+        h("span", { class: "side-title" }, t.title),
+      ),
+    ),
+  );
+}
+
+async function renderSidebar(route, keepForms) {
+  const box = document.getElementById("side-tasks");
+  let view;
+  try {
+    view = await sideTasks(route);
+  } catch {
+    return; // the main view shows the error (or the token form)
+  }
+  if (keepForms && box.firstChild && box.firstChild.isEqualNode(view)) return;
+  box.replaceChildren(view);
 }
 
 function card(task, byId) {
@@ -377,7 +561,7 @@ async function taskView(id) {
       "div",
       { class: "needs-box" },
       h("strong", null, "The agent needs a decision"),
-      h("div", { class: "text" }, wait.question),
+      md(outline(wait.question)),
       wait.options && h("div", { class: "options" }, wait.options.map((o) => h("button", { onclick: async () => (await answer(o), render()) }, o))),
       textForm(wait.options ? "Or answer in your own words" : "Your answer", "Answer", answer),
     );
@@ -386,11 +570,11 @@ async function taskView(id) {
       "div",
       { class: "needs-box" },
       h("strong", null, "This task is waiting for you"),
-      h("div", { class: "text" }, wait.reason),
+      md(outline(wait.reason)),
       textForm("Tell the agent what to do next", "Send and resume", (text) => api("POST", `/api/tasks/${id}/message`, { text })),
     );
   } else if (task.state === "waiting" && wait) {
-    needs = h("div", { class: "panel box" }, h("strong", null, stateLabel(task, wait)), h("div", { class: "text" }, wait.reason, wait.wakeAt ? ` (until ${new Date(wait.wakeAt).toLocaleString()})` : ""));
+    needs = h("div", { class: "panel box" }, h("strong", null, stateLabel(task, wait), wait.wakeAt ? ` (until ${new Date(wait.wakeAt).toLocaleString()})` : ""), md(outline(wait.reason)));
   }
 
   return h(
@@ -407,7 +591,7 @@ async function taskView(id) {
     task.qaTaskId && h("div", { class: "meta" }, h("a", { href: `#/task/${task.qaTaskId}` }, `QA task #${task.qaTaskId}`)),
     h("div", { class: "meta" }, badge(task, wait), h("span", null, `agent ${task.agent}`), h("span", null, task.workspace), task.parentId && h("a", { href: `#/task/${task.parentId}` }, `child of #${task.parentId}`), h("span", null, `updated ${ago(task.updatedAt)}`)),
     needs,
-    task.result && h("div", { class: "panel box" }, h("strong", null, "Result"), h("div", { class: "text" }, task.result)),
+    task.result && h("div", { class: "panel box" }, h("strong", null, "Result"), md(task.result)),
     h(
       "div",
       { class: "actions" },
@@ -418,32 +602,63 @@ async function taskView(id) {
     task.state !== "done" && !(task.state === "waiting" && wait?.kind === "human") && textForm("Send a message to the agent (delivered in its next turn)", "Send", (text) => api("POST", `/api/tasks/${id}/message`, { text })),
     task.state === "done" && textForm("Continue this task with new instructions", "Reopen", (instructions) => api("POST", `/api/tasks/${id}/reopen`, { instructions })),
     h("h2", null, "Goal"),
-    h("div", { class: "panel box text" }, task.goal),
+    h("div", { class: "panel box" }, md(task.goal)),
     attachments.length > 0 && [h("h2", null, `Attachments · ${attachments.length}`), attachmentsPanel(attachments)],
-    task.handover && [h("h2", null, "Handover"), h("div", { class: "panel box text" }, task.handover)],
+    task.handover && [h("h2", null, "Handover"), h("div", { class: "panel box" }, md(task.handover))],
     children.length > 0 && [h("h2", null, `Children · ${children.length}`), h("div", { class: "panel" }, children.map((c) => taskRow(c, null)))],
     turns.length > 0 && [h("h2", null, `Turns · ${turns.length}`), h("div", { class: "panel" }, [...turns].reverse().map((t, i) => turnBlock(t, i === 0)))],
   );
 }
 
 const openTurns = new Set();
+/** Turn output by turn id. A finished turn's log never changes, so it is fetched once. */
+const turnLogs = new Map();
+/** "md" (formatted) or "raw" per turn; formatted is the default. */
+const turnModes = new Map();
+/** Scroll offset of each open log, carried across the background refresh. */
+const logScroll = new Map();
+
 function turnBlock(turn, latest) {
   const running = turn.endedAt === null;
-  const pre = h("pre", { class: "log" }, "…");
-  const load = async () => {
-    const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
-    pre.textContent = (await api("GET", `/api/turns/${turn.id}/log`)) || "(no output)";
-    if (atBottom) pre.scrollTop = pre.scrollHeight;
+  const body = h("div", { class: "log", "data-turn": turn.id });
+  body.addEventListener("scroll", () => logScroll.set(turn.id, { top: body.scrollTop, atBottom: body.scrollTop + body.clientHeight >= body.scrollHeight - 8 }));
+  const mode = () => turnModes.get(turn.id) ?? "md";
+  const toggle = h("button", { type: "button", class: "log-mode", onclick: (e) => (e.preventDefault(), turnModes.set(turn.id, mode() === "md" ? "raw" : "md"), draw()) });
+  const draw = () => {
+    const text = turnLogs.get(turn.id);
+    toggle.textContent = mode() === "md" ? "Raw" : "Formatted";
+    body.classList.toggle("raw", mode() === "raw");
+    if (text === undefined) return body.replaceChildren(h("span", { class: "muted" }, "Loading…"));
+    if (!text) return body.replaceChildren(h("span", { class: "muted" }, running ? "No output yet." : "(no output)"));
+    body.replaceChildren(mode() === "raw" ? h("pre", null, text) : md(text));
   };
-  const open = openTurns.has(turn.id) || (latest && running);
+  const restoreScroll = () => {
+    const s = logScroll.get(turn.id);
+    if (!s || s.atBottom) body.scrollTop = body.scrollHeight;
+    else body.scrollTop = s.top;
+  };
+  const load = async () => {
+    if (turnLogs.has(turn.id) && !running) return;
+    const text = (await api("GET", `/api/turns/${turn.id}/log`)) ?? "";
+    if (turnLogs.get(turn.id) === text) return; // unchanged: leave the DOM alone, no flicker
+    const s = logScroll.get(turn.id);
+    turnLogs.set(turn.id, text);
+    // Re-find the live element: a refresh may have swapped this block for a newer one.
+    draw();
+    if (!s || s.atBottom) body.scrollTop = body.scrollHeight;
+    const live = document.querySelector(`.log[data-turn="${turn.id}"]`);
+    if (live && live !== body) live.dispatchEvent(new CustomEvent("tjorch:log"));
+  };
+  body.addEventListener("tjorch:log", () => (draw(), restoreScroll()));
+  const open = openTurns.has(turn.id) || (latest && running && !openTurns.has(-turn.id));
   const details = h(
     "details",
     {
       class: "turn",
       open,
       ontoggle: (e) => {
-        if (e.target.open) (openTurns.add(turn.id), load());
-        else openTurns.delete(turn.id);
+        if (e.target.open) (openTurns.add(turn.id), openTurns.delete(-turn.id), load(), requestAnimationFrame(restoreScroll));
+        else (openTurns.delete(turn.id), openTurns.add(-turn.id));
       },
     },
     h(
@@ -453,9 +668,11 @@ function turnBlock(turn, latest) {
       h("span", { class: "grow" }, turn.reminder ? "reminder: choose a next action" : "", turn.diagnostic ?? ""),
       turn.disposition && h("span", { class: "badge" }, `→ ${turn.disposition.kind}`),
       h("span", { class: `badge ${running ? "running" : turn.exit === "ok" ? "done" : "failed"}` }, running ? "running" : turn.exit),
+      toggle,
     ),
-    pre,
+    body,
   );
+  draw();
   if (open) load();
   return details;
 }
@@ -606,10 +823,14 @@ async function render({ keepForms = false } = {}) {
   // A background refresh must not wipe what the user is typing.
   if (keepForms && app.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
   if (keepForms && (dragging || pendingFiles > 0)) return;
+  // Don't yank text out from under someone selecting it to copy.
+  const selection = window.getSelection();
+  if (keepForms && selection && !selection.isCollapsed && app.contains(selection.anchorNode)) return;
   if (!keepForms) pendingFiles = 0;
   const section = route.startsWith("/automations") ? "automations" : route === "/list" ? "list" : route === "/" ? "board" : null;
   for (const link of document.querySelectorAll("[data-nav]")) link.classList.toggle("active", link.dataset.nav === section);
   app.classList.toggle("wide", route === "/");
+  renderSidebar(route, keepForms);
   let view;
   try {
     const task = /^\/task\/(\d+)$/.exec(route);
@@ -622,8 +843,15 @@ async function render({ keepForms = false } = {}) {
     view = err.unauthorized ? tokenView() : h("div", { class: "panel box error" }, err.message);
   }
   if (seq !== renderSeq || view === null) return;
+  // The poll redraws every 3 s. When nothing visible changed, keep the old nodes, so text
+  // doesn't flash, selections survive, and scroll positions stay where the reader left them.
+  if (keepForms && app.firstChild && app.firstChild.isEqualNode(view)) return;
   const scroll = window.scrollY;
   app.replaceChildren(view);
+  for (const log of app.querySelectorAll(".log[data-turn]")) {
+    const s = logScroll.get(Number(log.dataset.turn));
+    log.scrollTop = !s || s.atBottom ? log.scrollHeight : s.top;
+  }
   window.scrollTo(0, scroll);
 }
 

@@ -8,15 +8,16 @@
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <header>
+    <aside class="sidebar">
       <a class="brand" href="#/">tjorch</a>
+      <a class="button primary new-task" href="#/new">New task</a>
       <nav>
         <a href="#/" data-nav="board">Board</a>
-        <a href="#/list" data-nav="list">List</a>
+        <a href="#/list" data-nav="list">Tasks</a>
         <a href="#/automations" data-nav="automations">Automations</a>
       </nav>
-      <a class="button primary" href="#/new">New task</a>
-    </header>
+      <div id="side-tasks"></div>
+    </aside>
     <main id="app"></main>
     <script type="module" src="/app.js"></script>
   </body>
