@@ -378,17 +378,81 @@ async function boardView() {
         },
       },
       h("h2", null, `${name} · ${list.length}`),
-      shown.map((t) => card(t, byId)),
+      h("div", { class: "column-cards" }, shown.map((t) => card(t, byId))),
       !shown.length && h("div", { class: "column-empty" }, stage === "backlog" ? "New tasks wait here until you drag them to In progress." : "—"),
     );
     return col;
   };
+  const layout = boardLayout();
+  const layoutButton = (value, label, title) =>
+    h(
+      "button",
+      {
+        type: "button",
+        class: `layout-option${layout === value ? " active" : ""}`,
+        title,
+        "aria-pressed": String(layout === value),
+        onclick: () => {
+          localStorage.setItem(LAYOUT_KEY, value);
+          render();
+        },
+      },
+      label,
+    );
   return h(
     "div",
     null,
     needs.length > 0 && [h("h2", null, `Needs you · ${needs.length}`), h("div", { class: "panel" }, needs.map((t) => taskRow(t, t.wait)))],
-    h("div", { class: "board" }, STAGES.map(column)),
+    h(
+      "div",
+      { class: "board-bar" },
+      h("span", { class: "board-bar-label" }, "Layout"),
+      h("div", { class: "layout-toggle", role: "group" }, layoutButton("columns", "Horizontal", "Stages side by side as columns"), layoutButton("rows", "Vertical", "Stages stacked as rows")),
+    ),
+    h("div", { class: `board ${layout}` }, STAGES.map(column)),
   );
+}
+
+// The board's layout is a per-browser preference: "columns" lays stages out left to right,
+// "rows" stacks them top to bottom with the cards wrapping inside each stage.
+const LAYOUT_KEY = "tjorch.boardLayout";
+function boardLayout() {
+  return localStorage.getItem(LAYOUT_KEY) === "rows" ? "rows" : "columns";
+}
+
+// Sidebar: the open top-level tasks, the ones needing a human first, so any page is one click from them.
+async function sideTasks(route) {
+  const { tasks } = await api("GET", "/api/tasks");
+  const rank = (t) => (t.state === "waiting" && t.wait && t.wait.kind in NEEDS ? 0 : t.state === "running" ? 1 : 2);
+  const open = tasks.filter((t) => t.parentId === null && t.state !== "done").sort((a, b) => rank(a) - rank(b) || b.id - a.id);
+  const current = /^\/task\/(\d+)$/.exec(route)?.[1];
+  return h(
+    "div",
+    null,
+    h("h2", null, `Open tasks · ${open.length}`),
+    open.length === 0 && h("div", { class: "side-empty" }, "Nothing open."),
+    open.slice(0, 40).map((t) =>
+      h(
+        "a",
+        { class: `side-task${String(t.id) === current ? " active" : ""}`, href: `#/task/${t.id}`, title: `${t.title} — ${stateLabel(t, t.wait)}` },
+        h("span", { class: `dot ${rank(t) === 0 ? "needs" : t.state}` }),
+        h("span", { class: "id" }, `#${t.id}`),
+        h("span", { class: "side-title" }, t.title),
+      ),
+    ),
+  );
+}
+
+async function renderSidebar(route, keepForms) {
+  const box = document.getElementById("side-tasks");
+  let view;
+  try {
+    view = await sideTasks(route);
+  } catch {
+    return; // the main view shows the error (or the token form)
+  }
+  if (keepForms && box.firstChild && box.firstChild.isEqualNode(view)) return;
+  box.replaceChildren(view);
 }
 
 function card(task, byId) {
@@ -766,6 +830,7 @@ async function render({ keepForms = false } = {}) {
   const section = route.startsWith("/automations") ? "automations" : route === "/list" ? "list" : route === "/" ? "board" : null;
   for (const link of document.querySelectorAll("[data-nav]")) link.classList.toggle("active", link.dataset.nav === section);
   app.classList.toggle("wide", route === "/");
+  renderSidebar(route, keepForms);
   let view;
   try {
     const task = /^\/task\/(\d+)$/.exec(route);
